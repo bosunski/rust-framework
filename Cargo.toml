@@ -85,6 +85,7 @@ inertia = ["dep:inertia-laravel-rust", "laravel_core/inertia", "laravel_database
 ## The built-in view engine: MiniJinja, for `.html` views in Jinja's syntax.
 minijinja = ["dep:minijinja", "laravel_http/minijinja", "laravel_feature/minijinja"]
 ## Named, lazy database connections: `laravel::db`. Enable it through a driver feature below.
+database-d1 = ["database", "laravel_database/database-d1"]
 database = ["dep:sqlx", "dep:fake", "dep:laravel-rust-model-macros", "laravel_core/database", "laravel_database/database", "laravel_cache/database", "laravel_http/database", "laravel_queue/database", "laravel_events/database", "laravel_notifications/database", "laravel_workflow/database", "laravel_schedule/database", "laravel_feature/database"]
 ## SQLite database connections.
 database-sqlite = ["database", "sqlx/sqlite", "laravel_core/database-sqlite", "laravel_database/database-sqlite", "laravel_cache/database-sqlite", "laravel_http/database-sqlite", "laravel_queue/database-sqlite", "laravel_events/database-sqlite", "laravel_notifications/database-sqlite", "laravel_workflow/database-sqlite", "laravel_schedule/database-sqlite", "laravel_feature/database-sqlite", "laravel_search?/database-sqlite"]
@@ -163,7 +164,6 @@ serde_urlencoded.workspace = true
 sha1.workspace = true
 sha2.workspace = true
 shlex.workspace = true
-sqlx = { workspace = true, optional = true }
 subtle.workspace = true
 thiserror.workspace = true
 tower.workspace = true
@@ -182,6 +182,7 @@ signal-hook.workspace = true
 all-features = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+sqlx = { workspace = true, optional = true, features = ["runtime-tokio", "tls-rustls-ring"] }
 inertia-laravel-rust = { workspace = true, features = ["axum", "ssr"], optional = true }
 axum.workspace = true
 comfy-table.workspace = true
@@ -190,6 +191,7 @@ tokio.workspace = true
 tracing-appender.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+sqlx = { workspace = true, optional = true }
 axum = { version = "0.8", features = ["original-uri", "matched-path", "form", "json", "query"], default-features = false }
 comfy-table = { version = "7.2", default-features = false }
 tokio = { version = "1", features = ["rt", "io-util", "macros", "sync", "time"] }
@@ -326,7 +328,7 @@ sha1 = "0.11"
 sha2 = "0.11"
 shlex = "2"
 signal-hook = { version = "0.3.18", default-features = false }
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring", "time", "bigdecimal", "uuid", "json"] }
+sqlx = { version = "0.9", default-features = false, features = ["time", "bigdecimal", "uuid", "json"] }
 sqlx-core = { version = "0.9", default-features = false }
 subtle = "2"
 syn = { version = "2", default-features = false, features = ["derive", "full", "parsing", "proc-macro", "printing", "visit-mut"] }

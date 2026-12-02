@@ -1608,7 +1608,7 @@ checksum = "94e7099f6313ecacbe1256e8ff9d617b75d1bcb16a6fddef94866d225a01a14a"
 dependencies = [
  "io-lifetimes 2.0.4",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2688,6 +2688,7 @@ dependencies = [
  "serde_urlencoded",
  "sha2 0.11.0",
  "sqlx",
+ "sqlx-cloudflare-d1",
  "sqlx-core",
  "tempfile",
  "thiserror",
@@ -4393,6 +4394,33 @@ dependencies = [
  "sqlx-mysql",
  "sqlx-postgres",
  "sqlx-sqlite",
+]
+
+[[package]]
+name = "sqlx-cloudflare-core"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "807db43781178c80e324b5ae3f27635ef172396185541fbfd9b1ea478fa67d1d"
+dependencies = [
+ "js-sys",
+ "sqlx-core",
+ "wasm-bindgen",
+]
+
+[[package]]
+name = "sqlx-cloudflare-d1"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a9d593225d84dd7d81636da7881dfe775450c8ff6734617939b7e4b4c2236896"
+dependencies = [
+ "futures-core",
+ "futures-util",
+ "js-sys",
+ "log",
+ "sqlx-cloudflare-core",
+ "sqlx-core",
+ "wasm-bindgen",
+ "worker",
 ]
 
 [[package]]

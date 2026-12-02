@@ -138,6 +138,10 @@ impl<DB: Backend> Connection<DB> {
     /// The writer's `SQLx` pool, for tests that watch pools open and close.
     #[doc(hidden)]
     pub async fn native_pool(&self) -> Result<sqlx::Pool<DB>> {
+        if !DB::USES_POOL {
+            return Err(crate::error::fail("this database backend has no connection pool"));
+        }
+
         let pools = self.entry.pools();
         pools
             .writer
@@ -190,6 +194,10 @@ impl<DB: Backend> Connection<DB> {
     /// Acquire from `side`'s pools. A lost connection replaces the pools and closes the old ones,
     /// which fails every wait on them, so a closed wait moves to the new pools...
     async fn acquire_from(&self, side: Side<'_>) -> Result<Lease<DB>> {
+        if !DB::USES_POOL {
+            return Err(crate::error::fail("this database backend has no connection pool"));
+        }
+
         let pools = self.entry.pools();
         let acquired = self.acquire_in(&pools, side).await;
         let current = self.entry.pools();
@@ -280,6 +288,12 @@ impl<DB: Backend> Connection<DB> {
     /// rejects it. Also returns an error when another task, such as the one that spawned this
     /// one, runs a transaction open on this connection.
     pub async fn begin(&self) -> Result<Transaction<'static, DB>> {
+        if !DB::USES_POOL {
+            return Err(crate::error::fail(
+                "this database backend does not support interactive transactions",
+            ));
+        }
+
         if let Some(joined) = self.joined(None)? {
             self.entry.before_transaction(joined.pinned.depth)?;
             let frame = Arc::clone(&joined.frame);
