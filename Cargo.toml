@@ -146,7 +146,7 @@ hmac.workspace = true
 http.workspace = true
 http-body.workspace = true
 http-body-util.workspace = true
-inertia-laravel-rust = { workspace = true, features = ["axum", "ssr"], optional = true }
+inertia-laravel-rust = { workspace = true, features = ["axum"], optional = true }
 inventory.workspace = true
 jiff.workspace = true
 laravel-vite-rust.workspace = true
@@ -182,6 +182,7 @@ signal-hook.workspace = true
 all-features = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+inertia-laravel-rust = { workspace = true, features = ["axum", "ssr"], optional = true }
 axum.workspace = true
 comfy-table.workspace = true
 rustls.workspace = true

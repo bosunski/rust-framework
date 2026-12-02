@@ -53,7 +53,7 @@ http-body-util.workspace = true
 idna.workspace = true
 indexmap.workspace = true
 infer.workspace = true
-inertia-laravel-rust = { workspace = true, optional = true, features = ["axum", "ssr"] }
+inertia-laravel-rust = { workspace = true, optional = true, features = ["axum"] }
 inventory.workspace = true
 ipnet.workspace = true
 jiff.workspace = true
@@ -86,6 +86,7 @@ uuid.workspace = true
 laravel-vite-rust.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+inertia-laravel-rust = { workspace = true, optional = true, features = ["axum", "ssr"] }
 axum.workspace = true
 cap-std.workspace = true
 tokio.workspace = true
