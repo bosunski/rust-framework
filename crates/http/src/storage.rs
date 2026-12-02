@@ -98,7 +98,11 @@ impl StorageManager {
         Ok(disk)
     }
 
-    /// Registers a named disk before any disk is resolved. Names must be unique.
+    /// Registers a named disk before any disk is resolved.
+    ///
+    /// # Errors
+    /// Fails if the name is empty, the name is already configured or registered, or a disk has
+    /// already been resolved.
     pub fn register(&self, name: impl Into<String>, disk: Disk) -> Result<()> {
         let name = name.into();
         let mut registry = self.registry.lock().unwrap_or_else(PoisonError::into_inner);
