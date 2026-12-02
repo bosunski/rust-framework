@@ -1,4 +1,6 @@
-use std::{fmt, io};
+use std::fmt;
+#[cfg(not(target_arch = "wasm32"))]
+use std::io;
 
 use crate::Error;
 
@@ -109,6 +111,7 @@ impl fmt::Display for TooLarge {
 
 impl std::error::Error for TooLarge {}
 
+#[cfg(not(target_arch = "wasm32"))]
 #[track_caller]
 pub(crate) fn not_found(path: &str) -> Error {
     NotFound::new(path).into_error()
@@ -147,6 +150,7 @@ pub(crate) fn unsupported(operation: impl fmt::Display) -> Error {
 
 /// Converts an I/O error on a file into an error, or into [`NotFound`] when the file doesn't
 /// exist.
+#[cfg(not(target_arch = "wasm32"))]
 #[track_caller]
 pub(crate) fn io(path: &str, error: io::Error) -> Error {
     if error.kind() == io::ErrorKind::NotFound {

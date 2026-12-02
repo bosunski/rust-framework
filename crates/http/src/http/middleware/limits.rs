@@ -348,9 +348,9 @@ where
     let timeout = closest(request.extensions(), |limits| limits.timeout).unwrap_or(Timeout::DEFAULT);
 
     match timeout.0 {
-        Some(after) => tokio::time::timeout(after, crate::http::call_next(next, request))
+        Some(after) => crate::task::timeout_duration(after, crate::http::call_next(next, request))
             .await
-            .unwrap_or_else(|_| Error::new(503, TimedOut { after }).into_response()),
+            .unwrap_or_else(|| Error::new(503, TimedOut { after }).into_response()),
         None => crate::http::call_next(next, request).await,
     }
 }
