@@ -10,7 +10,7 @@ use tracing::Instrument;
 use url::Url;
 
 use super::error::display_url;
-use super::{ConnectionError, Error, Response};
+use super::{ConnectionError, Error, Response, TransportBody};
 
 /// A response whose body you read as it arrives, from
 /// [`PendingRequest::stream`](super::PendingRequest::stream).
@@ -49,6 +49,7 @@ pub struct StreamedResponse {
 
 pub(super) enum Body {
     Read(Bytes),
+    Transport(TransportBody, Duration, tracing::Span),
     /// The response, its idle timeout, and the request's span, which each read of the body
     /// enters so the span ends when the body does.
     Network(reqwest::Response, Duration, tracing::Span),
@@ -56,8 +57,9 @@ pub(super) enum Body {
 
 impl StreamedResponse {
     pub(super) fn attach_span(&mut self, span: tracing::Span) {
-        if let Body::Network(_, _, slot) = &mut self.body {
-            *slot = span;
+        match &mut self.body {
+            Body::Read(_) => {}
+            Body::Network(_, _, slot) | Body::Transport(_, _, slot) => *slot = span,
         }
     }
 
@@ -115,6 +117,14 @@ impl StreamedResponse {
     pub fn chunks(self) -> impl Stream<Item = Result<Bytes, Error>> + Send + Unpin + 'static {
         match self.body {
             Body::Read(body) => stream::iter(lines(&body).into_iter().map(Ok)).boxed(),
+            Body::Transport(body, idle, span) => {
+                let redact_url = self.redact_url;
+                stream::try_unfold((body, span, self.url), move |(mut body, span, url)| async move {
+                    let chunk = transport_chunk(&mut body, idle, &url, redact_url, &span).await?;
+                    Ok(chunk.map(|chunk| (chunk, (body, span, url))))
+                })
+                .boxed()
+            }
             Body::Network(response, idle, span) => {
                 let redact_url = self.redact_url;
                 stream::try_unfold(
@@ -183,6 +193,13 @@ impl StreamedResponse {
     pub async fn into_response(self) -> Result<Response, Error> {
         let body = match self.body {
             Body::Read(body) => body,
+            Body::Transport(mut stream, idle, span) => {
+                let mut body = BytesMut::new();
+                while let Some(chunk) = transport_chunk(&mut stream, idle, &self.url, self.redact_url, &span).await? {
+                    body.extend_from_slice(&chunk);
+                }
+                body.freeze()
+            }
             Body::Network(mut response, idle, span) => {
                 let mut body = BytesMut::new();
                 while let Some(chunk) = next_chunk(&mut response, idle, &span, &self.url, self.redact_url).await? {
@@ -205,7 +222,7 @@ impl StreamedResponse {
     pub(super) fn so_far(&self) -> Response {
         let body = match &self.body {
             Body::Read(body) => body.clone(),
-            Body::Network(..) => Bytes::new(),
+            Body::Network(..) | Body::Transport(..) => Bytes::new(),
         };
 
         Response::new(
@@ -240,21 +257,50 @@ impl fmt::Debug for StreamedResponse {
     }
 }
 
+async fn transport_chunk(
+    body: &mut TransportBody,
+    idle: Duration,
+    url: &Url,
+    redact_url: bool,
+    span: &tracing::Span,
+) -> Result<Option<Bytes>, Error> {
+    let chunk = within_limit(idle, url, redact_url, async {
+        body.next().await.transpose().map_err(|error| Error::Connection(error.for_transport(url, redact_url)))
+    })
+    .instrument(span.clone())
+    .await;
+    if let Err(error) = &chunk {
+        crate::foundation::telemetry::fail(span, error);
+    }
+    chunk
+}
+
 pub(super) async fn within<T>(
     limit: Duration,
     url: &Url,
     redact_url: bool,
     operation: impl Future<Output = reqwest::Result<T>>,
 ) -> Result<T, Error> {
-    let outcome = if limit.is_zero() {
-        operation.await
-    } else {
-        tokio::time::timeout(limit, operation)
+    within_limit(limit, url, async {
+        operation
             .await
-            .map_err(|_| Error::Connection(ConnectionError::timed_out(url, redact_url)))?
-    };
+            .map_err(|error| Error::Connection(ConnectionError::new(url, redact_url, error)))
+    })
+    .await
+}
 
-    outcome.map_err(|error| Error::Connection(ConnectionError::new(url, redact_url, error)))
+pub(super) async fn within_limit<T>(
+    limit: Duration,
+    url: &Url,
+    redact_url: bool,
+    operation: impl Future<Output = Result<T, Error>>,
+) -> Result<T, Error> {
+    if limit.is_zero() {
+        return operation.await;
+    }
+    tokio::time::timeout(limit, operation)
+        .await
+        .map_err(|_| Error::Connection(ConnectionError::timed_out(url, redact_url)))?
 }
 
 /// Read the next chunk of a network body, waiting up to `idle` for it, in the request's span, which

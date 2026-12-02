@@ -2,6 +2,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
+use futures_util::StreamExt;
 use http::StatusCode;
 use tracing::Instrument as _;
 
@@ -10,8 +11,8 @@ use super::error::{display_url, span_url};
 use super::fake::{Answer, Fakes, Recording};
 use super::retry::{Retry, RetryWhen, retry_after};
 use super::service::ConfigureTransport;
-use super::stream::{Body, StreamedResponse, within};
-use super::{Client, Error, InvalidRequest, Request, Response};
+use super::stream::{Body, StreamedResponse, within, within_limit};
+use super::{Client, Error, HttpTransport, InvalidRequest, Request, Response};
 
 const ERROR_BODY_LIMIT: usize = 8 * 1024;
 
@@ -220,6 +221,70 @@ impl Prepared {
 
     /// Send the request over the network, waiting up to `limit` for the response, or for a streamed one to begin.
     async fn dispatch(&self, client: &Client, head: &Request, limit: Duration) -> Result<StreamedResponse, Error> {
+        if let Some(transport) = &client.custom_transport {
+            return self.dispatch_custom(client, transport.as_ref(), head, limit).await;
+        }
+        self.dispatch_native(client, head, limit).await
+    }
+
+    async fn dispatch_custom(
+        &self,
+        client: &Client,
+        transport: &dyn HttpTransport,
+        head: &Request,
+        limit: Duration,
+    ) -> Result<StreamedResponse, Error> {
+        if client.has_transport_configuration() || !self.configure_transport.is_empty() {
+            return Err(Error::Invalid(InvalidRequest::new(
+                "Reqwest transport callbacks cannot configure a custom HTTP transport",
+            )));
+        }
+        let Outgoing::Bytes(bytes) = &self.body else {
+            return Err(Error::Invalid(InvalidRequest::new(
+                "the custom HTTP transport requires an in-memory request without attachments",
+            )));
+        };
+        let mut request = http::Request::builder()
+            .method(head.method.clone())
+            .uri(head.url.as_str())
+            .body(bytes.clone())
+            .map_err(|error| Error::Invalid(InvalidRequest::new("invalid transport request").with_source(error)))?;
+        *request.headers_mut() = head.headers.clone();
+
+        within_limit(limit, &head.url, self.redact_url, async {
+            let response = transport.send(request).await.map_err(|error| Error::Connection(error.for_transport(&head.url, self.redact_url)))?;
+            let (parts, mut stream) = response.into_parts();
+            let url = parts
+                .extensions
+                .get::<url::Url>()
+                .cloned()
+                .unwrap_or_else(|| head.url.clone());
+            let body = if self.streaming {
+                Body::Transport(stream, self.timeout, tracing::Span::none())
+            } else {
+                let mut bytes = BytesMut::new();
+                while let Some(chunk) = stream.next().await {
+                    bytes.extend_from_slice(&chunk.map_err(|error| Error::Connection(error.for_transport(&url, self.redact_url)))?);
+                }
+                Body::Read(bytes.freeze())
+            };
+            Ok(StreamedResponse {
+                status: parts.status,
+                headers: parts.headers,
+                url,
+                redact_url: self.redact_url,
+                body,
+            })
+        })
+        .await
+    }
+
+    async fn dispatch_native(
+        &self,
+        client: &Client,
+        head: &Request,
+        limit: Duration,
+    ) -> Result<StreamedResponse, Error> {
         let (url, timeout) = (&head.url, self.timeout);
         let transport = client
             .transport(self)
@@ -262,6 +327,22 @@ async fn diagnostic(mut response: StreamedResponse) -> StreamedResponse {
         Body::Read(mut body) => {
             body.truncate(ERROR_BODY_LIMIT);
             Body::Read(body)
+        }
+        Body::Transport(mut stream, idle, _span) => {
+            let mut body = BytesMut::new();
+            let _ = within_limit(idle, &response.url, response.redact_url, async {
+                while body.len() < ERROR_BODY_LIMIT {
+                    let Some(chunk) = stream.next().await else {
+                        break;
+                    };
+                    let chunk = chunk.map_err(Error::Connection)?;
+                    let length = chunk.len().min(ERROR_BODY_LIMIT - body.len());
+                    body.extend_from_slice(&chunk[..length]);
+                }
+                Ok(())
+            })
+            .await;
+            Body::Read(body.freeze())
         }
         Body::Network(mut network, idle, _span) => {
             let mut body = BytesMut::new();
