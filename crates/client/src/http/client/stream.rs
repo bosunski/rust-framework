@@ -51,6 +51,7 @@ pub(super) enum Body {
     Transport(TransportBody, Duration, tracing::Span),
     /// The response, its idle timeout, and the request's span, which each read of the body
     /// enters so the span ends when the body does.
+    #[cfg(not(target_arch = "wasm32"))]
     Network(reqwest::Response, Duration, tracing::Span),
 }
 
@@ -58,7 +59,9 @@ impl StreamedResponse {
     pub(super) fn attach_span(&mut self, span: tracing::Span) {
         match &mut self.body {
             Body::Read(_) => {}
-            Body::Network(_, _, slot) | Body::Transport(_, _, slot) => *slot = span,
+            Body::Transport(_, _, slot) => *slot = span,
+            #[cfg(not(target_arch = "wasm32"))]
+            Body::Network(_, _, slot) => *slot = span,
         }
     }
 
@@ -130,6 +133,7 @@ impl StreamedResponse {
                 }
             })
             .boxed(),
+            #[cfg(not(target_arch = "wasm32"))]
             Body::Network(response, idle, span) => stream::try_unfold((response, span), move |(mut response, span)| {
                 let url = self.url.clone();
                 async move {
@@ -218,6 +222,7 @@ impl StreamedResponse {
                 }
                 body.freeze()
             }
+            #[cfg(not(target_arch = "wasm32"))]
             Body::Network(mut response, idle, span) => {
                 let mut body = BytesMut::new();
                 loop {
@@ -241,7 +246,9 @@ impl StreamedResponse {
     pub(super) fn so_far(&self) -> Response {
         let body = match &self.body {
             Body::Read(body) => body.clone(),
-            Body::Network(..) | Body::Transport(..) => Bytes::new(),
+            Body::Transport(..) => Bytes::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Body::Network(..) => Bytes::new(),
         };
 
         Response::new(self.status, self.headers.clone(), body, self.url.clone())
@@ -276,19 +283,6 @@ async fn transport_chunk(body: &mut TransportBody, idle: Duration, url: &Url) ->
     .await
 }
 
-pub(super) async fn within<T>(
-    limit: Duration,
-    url: &Url,
-    operation: impl Future<Output = reqwest::Result<T>>,
-) -> Result<T, Error> {
-    within_limit(limit, url, async {
-        operation
-            .await
-            .map_err(|error| Error::Connection(ConnectionError::new(url, error)))
-    })
-    .await
-}
-
 pub(super) async fn within_limit<T>(
     limit: Duration,
     url: &Url,
@@ -297,9 +291,26 @@ pub(super) async fn within_limit<T>(
     if limit.is_zero() {
         return operation.await;
     }
-    tokio::time::timeout(limit, operation)
+    crate::task::timeout_duration(limit, operation)
         .await
-        .map_err(|_| Error::Connection(ConnectionError::timed_out(url)))?
+        .ok_or_else(|| Error::Connection(ConnectionError::timed_out(url)))?
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) async fn within<T>(
+    limit: Duration,
+    url: &Url,
+    operation: impl Future<Output = reqwest::Result<T>>,
+) -> Result<T, Error> {
+    let outcome = if limit.is_zero() {
+        operation.await
+    } else {
+        tokio::time::timeout(limit, operation)
+            .await
+            .map_err(|_| Error::Connection(ConnectionError::timed_out(url)))?
+    };
+
+    outcome.map_err(|error| Error::Connection(ConnectionError::new(url, error)))
 }
 
 fn lines(body: &Bytes) -> Vec<Bytes> {
