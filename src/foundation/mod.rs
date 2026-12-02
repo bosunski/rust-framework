@@ -832,7 +832,7 @@ impl ApplicationBuilder {
     /// - On MySQL, a DDL statement such as `CREATE TABLE` commits the transaction. Later statements
     ///   then commit as they run, and the application's transactions fail. Laravel rebuilds the copy
     ///   before the next test uses it.
-    #[cfg(feature = "database")]
+    #[cfg(all(feature = "database", not(target_arch = "wasm32")))]
     pub fn refresh_database(self) -> Self {
         self.registration(|app, _| {
             app.instance(crate::db::migrations::refresh::RefreshDatabase);
@@ -859,7 +859,7 @@ impl ApplicationBuilder {
     /// [`#[seeder]`](macro@crate::db::seeder) that the database's [`seed_once`](Self::seed_once)
     /// seeder already ran doesn't run again. Without `refresh_database`, the application fails to
     /// boot rather than seed a database that isn't a test's.
-    #[cfg(feature = "database")]
+    #[cfg(all(feature = "database", not(target_arch = "wasm32")))]
     pub fn seed<S, F>(self, seeder: S) -> Self
     where
         S: FnOnce() -> F + Send + 'static,
@@ -1131,7 +1131,10 @@ fn register(
 /// Bind the migrations, schema dumps, and seeders, and check that the test database options fit
 /// the environment.
 #[cfg(feature = "database")]
-fn register_database(registrar: &mut Registrar, config: &Config) -> Result<(), StartupError> {
+fn register_database(
+    registrar: &mut Registrar,
+    #[cfg_attr(target_arch = "wasm32", allow(unused_variables))] config: &Config,
+) -> Result<(), StartupError> {
     let migrations = std::mem::take(&mut registrar.migrations);
     migrations.validate().map_err(StartupError::Migrations)?;
     registrar.instance(migrations);
@@ -1139,12 +1142,15 @@ fn register_database(registrar: &mut Registrar, config: &Config) -> Result<(), S
         registrar.instance(crate::db::SchemaDumps::default());
     }
 
-    let refreshes = registrar.is_bound::<crate::db::migrations::refresh::RefreshDatabase>();
-    if refreshes && config.app.env != crate::config::app::Environment::Testing {
-        return Err(StartupError::RefreshDatabase(config.app.env.as_str().to_owned()));
-    }
-    if !refreshes && registrar.is_bound::<crate::db::seeders::SeedOnce>() {
-        return Err(StartupError::SeedOnce);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let refreshes = registrar.is_bound::<crate::db::migrations::refresh::RefreshDatabase>();
+        if refreshes && config.app.env != crate::config::app::Environment::Testing {
+            return Err(StartupError::RefreshDatabase(config.app.env.as_str().to_owned()));
+        }
+        if !refreshes && registrar.is_bound::<crate::db::seeders::SeedOnce>() {
+            return Err(StartupError::SeedOnce);
+        }
     }
 
     let seeders = std::mem::take(&mut registrar.seeders);
