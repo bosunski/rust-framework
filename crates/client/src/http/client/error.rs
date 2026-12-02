@@ -111,6 +111,26 @@ pub struct ConnectionError {
 }
 
 impl ConnectionError {
+    /// A transport failure expressed without potentially sensitive request details.
+    pub fn transport_failed(url: &str) -> Self {
+        let url = Url::parse(url).map_or_else(|_| "(invalid URL)".to_owned(), |url| redact(&url));
+        Self {
+            url,
+            reason: "HTTP transport failed".to_owned(),
+            timeout: false,
+            kind: "_OTHER",
+            source: None,
+        }
+    }
+
+    pub(super) fn for_transport(mut self, url: &Url, redact_url: bool) -> Self {
+        if redact_url {
+            self.url = display_url(url, true);
+            self.source = None;
+        }
+        self
+    }
+
     pub(super) fn new(url: &Url, redact_url: bool, error: reqwest::Error) -> Self {
         let mut reason: &dyn StdError = &error;
         while let Some(source) = reason.source() {
