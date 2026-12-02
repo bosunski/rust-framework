@@ -2,9 +2,12 @@ use std::{fmt, pin::Pin, sync::Arc, time::SystemTime};
 
 use bytes::{Bytes, BytesMut};
 use futures_util::future::BoxFuture;
+#[cfg(not(target_arch = "wasm32"))]
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
-use super::{NotFound, bucket::Bucket as _, error, local::Local};
+#[cfg(not(target_arch = "wasm32"))]
+use super::{bucket::Bucket as _, local::Local};
+use super::{NotFound, error};
 use crate::Result;
 use crate::config::filesystems::Promotion;
 use crate::stream::{Stream, StreamExt, TryStreamExt};
@@ -118,10 +121,12 @@ pub(crate) enum Backend {
 
 /// A backend that holds files. Writes and promotions always go to a `Store`.
 pub(crate) enum Store {
+    #[cfg(not(target_arch = "wasm32"))]
     Local(Arc<Local>),
     Custom(Arc<dyn StorageDriver>),
-    #[cfg(feature = "s3")]
+    #[cfg(all(feature = "s3", not(target_arch = "wasm32")))]
     S3(super::s3::S3),
+    #[cfg(not(target_arch = "wasm32"))]
     LaravelCloud(super::laravel_cloud::LaravelCloud),
 }
 
@@ -147,13 +152,15 @@ impl fmt::Debug for Store {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Custom(_) => f.write_str("Custom"),
+            #[cfg(not(target_arch = "wasm32"))]
             Self::Local(local) => f
                 .debug_struct("Local")
                 .field("root", &local.root)
                 .field("fake", &local.fake.as_ref().map(|fake| &fake.name))
                 .finish_non_exhaustive(),
-            #[cfg(feature = "s3")]
+            #[cfg(all(feature = "s3", not(target_arch = "wasm32")))]
             Self::S3(s3) => f.debug_struct("S3").field("config", &s3.config).finish_non_exhaustive(),
+            #[cfg(not(target_arch = "wasm32"))]
             Self::LaravelCloud(cloud) => f
                 .debug_struct("LaravelCloud")
                 .field("config", &cloud.config)
@@ -207,7 +214,12 @@ impl Disk {
                     if *promotion == Promotion::Disabled {
                         return Ok(read);
                     }
+                    #[cfg(target_arch = "wasm32")]
+                    return Err(error::unsupported(
+                        "read-through promotion requires a temporary filesystem",
+                    ));
 
+                    #[cfg(not(target_arch = "wasm32"))]
                     primary.promote(path, read, *promotion).await
                 }
             }
@@ -216,6 +228,7 @@ impl Disk {
 
     /// Copies a file that the fallback returned to this primary disk, and returns the file. The
     /// file is spooled to a temporary file first, so the caller reads it once the copy is done.
+    #[cfg(not(target_arch = "wasm32"))]
     async fn promote(&self, path: &str, mut read: ReadFile, promotion: Promotion) -> Result<ReadFile> {
         let file = crate::task::spawn_blocking(tempfile::tempfile).await??;
         let mut spool = tokio::fs::File::from_std(file);
@@ -350,8 +363,20 @@ impl Disk {
             } else {
                 format!("{directory}/{name}")
             };
-            let source = tokio::fs::File::open(file.path()).await?;
-            self.write_boxed(&path, super::local::stream_file(source)).await?;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let source = tokio::fs::File::open(file.path()).await?;
+                self.write_boxed(&path, super::local::stream_file(source))
+                    .await?;
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let _ = (file, path);
+                Err(error::unsupported(
+                    "UploadedFile storage requires native multipart parsing",
+                ))
+            }
+            #[cfg(not(target_arch = "wasm32"))]
             Ok(path)
         })
     }
@@ -737,6 +762,7 @@ impl Disk {
             }
             return Ok(());
         }
+        #[cfg(not(target_arch = "wasm32"))]
         if delete
             && let (Backend::Store(Store::Local(source)), Store::Local(target)) = (&*self.0, destination_store)
             && source.same_root(target).await?
@@ -923,17 +949,23 @@ impl Disk {
 macro_rules! on_driver {
     ($store:expr, $driver:ident => $call:expr, $custom:pat => $fallback:expr) => {
         match $store {
+            #[cfg(not(target_arch = "wasm32"))]
             Store::Local($driver) => $call,
             $custom => $fallback,
-            #[cfg(feature = "s3")]
+            #[cfg(all(feature = "s3", not(target_arch = "wasm32")))]
             Store::S3($driver) => $call,
+            #[cfg(not(target_arch = "wasm32"))]
             Store::LaravelCloud($driver) => $call,
         }
     };
 }
 
 impl Store {
-    pub(crate) async fn read_range(&self, path: &str, range: Option<&str>) -> Result<ReadFile> {
+    pub(crate) async fn read_range(
+        &self,
+        path: &str,
+        #[cfg_attr(target_arch = "wasm32", allow(unused_variables))] range: Option<&str>,
+    ) -> Result<ReadFile> {
         on_driver!(
             self,
             driver => driver.read_range(path, range).await,
@@ -978,6 +1010,7 @@ impl Store {
         .map_err(|error| self.failed("create", path, error))
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
     async fn directory_exists(&self, path: &str) -> Result<bool> {
         on_driver!(
             self,
@@ -995,6 +1028,7 @@ impl Store {
         .map_err(|error| self.failed("delete", path, error))
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
     fn list(&self, path: String, recursive: bool, directories: bool) -> EntryStream {
         on_driver!(
             self,
@@ -1013,9 +1047,11 @@ impl Store {
         }
         let location = match self {
             Self::Custom(_) => path.to_owned(),
+            #[cfg(not(target_arch = "wasm32"))]
             Self::Local(local) => local.root.join(path).display().to_string(),
-            #[cfg(feature = "s3")]
+            #[cfg(all(feature = "s3", not(target_arch = "wasm32")))]
             Self::S3(s3) => format!("s3://{}/{path}", s3.config.bucket),
+            #[cfg(not(target_arch = "wasm32"))]
             Self::LaravelCloud(cloud) => format!("laravel-cloud://{}/{path}", cloud.config.bucket),
         };
 
@@ -1024,10 +1060,12 @@ impl Store {
 
     /// Copies an object between buckets on the bucket's side. Returns `false` when the stores
     /// can't, so the caller streams the bytes instead.
+    #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
     async fn copy_from(&self, source: &Store, path: &str, destination: &str) -> Result<bool> {
         match (source, self) {
-            #[cfg(feature = "s3")]
+            #[cfg(all(feature = "s3", not(target_arch = "wasm32")))]
             (Self::S3(source), Self::S3(target)) => target.copy_from(source, path, destination).await,
+            #[cfg(not(target_arch = "wasm32"))]
             (Self::LaravelCloud(source), Self::LaravelCloud(target)) => {
                 target.copy_from(source, path, destination).await
             }
@@ -1037,13 +1075,19 @@ impl Store {
 
     pub(crate) fn local_mount(&self) -> Option<&str> {
         match self {
+            Self::Custom(_) => None,
+            #[cfg(not(target_arch = "wasm32"))]
             Self::Local(local) => local.mount.as_deref(),
-            _ => None,
+            #[cfg(all(feature = "s3", not(target_arch = "wasm32")))]
+            Self::S3(_) => None,
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::LaravelCloud(_) => None,
         }
     }
 
     pub(crate) fn fake_without_mount(&self) -> Option<&str> {
         match self {
+            #[cfg(not(target_arch = "wasm32"))]
             Self::Local(local) if local.mount.is_none() => local.fake.as_ref().map(|fake| fake.name.as_str()),
             _ => None,
         }
@@ -1051,24 +1095,29 @@ impl Store {
 
     pub(crate) fn public_url(&self) -> Result<Option<String>> {
         match self {
-            Self::Local(local) => Ok(if local.public { local.mount.clone() } else { None }),
-            #[cfg(feature = "s3")]
-            Self::S3(s3) => s3.public_url().map(Some),
-            Self::LaravelCloud(cloud) => Ok(cloud.public_url()),
             Self::Custom(_) => Ok(None),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Local(local) => Ok(if local.public { local.mount.clone() } else { None }),
+            #[cfg(all(feature = "s3", not(target_arch = "wasm32")))]
+            Self::S3(s3) => s3.public_url().map(Some),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::LaravelCloud(cloud) => Ok(cloud.public_url()),
         }
     }
 
     async fn same_backend(&self, other: &Store) -> Result<bool> {
         match (self, other) {
             (Self::Custom(a), Self::Custom(b)) => Ok(Arc::ptr_eq(a, b)),
+            #[cfg(not(target_arch = "wasm32"))]
             (Self::Local(a), Self::Local(b)) => a.same_root(b).await,
-            #[cfg(feature = "s3")]
+            #[cfg(all(feature = "s3", not(target_arch = "wasm32")))]
             // Different endpoints and signing regions may still address the same bucket...
             (Self::S3(a), Self::S3(b)) => Ok(a.config.bucket == b.config.bucket),
+            #[cfg(not(target_arch = "wasm32"))]
             (Self::LaravelCloud(a), Self::LaravelCloud(b)) => {
                 Ok(a.config.bucket == b.config.bucket && a.config.endpoint == b.config.endpoint)
             }
+            #[cfg(not(target_arch = "wasm32"))]
             _ => Ok(false),
         }
     }
@@ -1077,10 +1126,11 @@ impl Store {
         if path == destination && self.same_backend(other).await? {
             return Ok(true);
         }
-        match (self, other) {
-            (Self::Local(a), Self::Local(b)) => a.same_file(path, b, destination).await,
-            _ => Ok(false),
+        #[cfg(not(target_arch = "wasm32"))]
+        if let (Self::Local(a), Self::Local(b)) = (self, other) {
+            return a.same_file(path, b, destination).await;
         }
+        Ok(false)
     }
 }
 

@@ -11,7 +11,7 @@ use super::disk::{Backend, Store, normalize};
 use super::{ByteStream, Disk, error};
 use crate::config::filesystems::{DiskConfig, Filesystems, LocalDisk};
 use crate::context::{Context, Internals};
-use crate::http::file::content_disposition;
+use crate::http::download::content_disposition;
 use crate::routing::{signed, url::encode_segment};
 use crate::time::Moment;
 
@@ -91,6 +91,7 @@ impl FileResponse {
         } else {
             let (file, positioned) = match &*self.disk.0 {
                 Backend::Store(Store::Custom(_)) => (self.disk.read_stream(&self.path).await, false),
+                #[cfg(not(target_arch = "wasm32"))]
                 Backend::Store(store) => (store.read_range(&self.path, range).await, true),
                 Backend::ReadThrough { .. } => (self.disk.read_stream(&self.path).await, false),
             };
@@ -304,8 +305,9 @@ async fn signed_request(store: &Store, path: &str, expires: SystemTime, upload: 
         crate::url::to(&format!("{}/{}?{query}", encode_segment(name), encode(path)))
     } else {
         return match store {
-            #[cfg(feature = "s3")]
+            #[cfg(all(feature = "s3", not(target_arch = "wasm32")))]
             Store::S3(s3) => s3.presign(path, expires, upload).await,
+            #[cfg(not(target_arch = "wasm32"))]
             Store::LaravelCloud(cloud) => cloud.presign(path, expires, upload),
             Store::Custom(driver) if !upload => Ok(SignedRequest {
                 url: driver.temporary_download_url(path, expires)?,
@@ -313,6 +315,7 @@ async fn signed_request(store: &Store, path: &str, expires: SystemTime, upload: 
                 headers: HeaderMap::new(),
             }),
             Store::Custom(_) => Err(error::unsupported("signed uploads on custom disks")),
+            #[cfg(not(target_arch = "wasm32"))]
             Store::Local(_) => Err(error::unsupported("local disks use application-signed URLs")),
         };
     };
@@ -323,6 +326,12 @@ async fn signed_request(store: &Store, path: &str, expires: SystemTime, upload: 
     })
 }
 
+#[cfg(target_arch = "wasm32")]
+fn require_registered_mount(_store: &Store, _path: &str) -> crate::Result<()> {
+    Err(error::unsupported("local URLs need a filesystem"))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn require_registered_mount(store: &Store, path: &str) -> crate::Result<()> {
     if !super::manager().owns_mount(store, path) {
         return Err(error::unsupported(

@@ -1,5 +1,6 @@
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::BytesMut;
 use futures_util::StreamExt;
@@ -11,8 +12,11 @@ use super::error::{display_url, span_url};
 use super::fake::{Answer, Fakes, Recording};
 use super::retry::{Retry, RetryWhen, retry_after};
 use super::service::ConfigureTransport;
-use super::stream::{Body, StreamedResponse, within, within_limit};
+#[cfg(not(target_arch = "wasm32"))]
+use super::stream::within;
+use super::stream::{Body, StreamedResponse, within_limit};
 use super::{Client, Error, HttpTransport, InvalidRequest, Request, Response};
+use crate::clock::Instant;
 
 const ERROR_BODY_LIMIT: usize = 8 * 1024;
 
@@ -28,6 +32,7 @@ pub(super) struct Prepared {
     pub(super) retry: Option<Retry>,
     pub(super) retry_when: Option<RetryWhen>,
     pub(super) configure_transport: Vec<ConfigureTransport>,
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) transport: OnceLock<Result<reqwest::Client, InvalidRequest>>,
 }
 
@@ -54,7 +59,11 @@ impl Prepared {
                 // wait still counts toward the total timeout, as a real one would...
                 deadline = deadline.and_then(|deadline| deadline.checked_sub(wait));
             } else {
+                #[cfg(not(target_arch = "wasm32"))]
                 tokio::time::sleep(wait).await;
+                #[cfg(target_arch = "wasm32")]
+                worker::send::SendFuture::new(worker::Delay::from(wait.min(Duration::from_millis(i32::MAX as u64))))
+                    .await;
             }
             attempt += 1;
         }
@@ -224,7 +233,14 @@ impl Prepared {
         if let Some(transport) = &client.custom_transport {
             return self.dispatch_custom(client, transport.as_ref(), head, limit).await;
         }
-        self.dispatch_native(client, head, limit).await
+
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.dispatch_native(client, head, limit).await;
+
+        #[cfg(target_arch = "wasm32")]
+        Err(Error::Invalid(InvalidRequest::new(
+            "outbound HTTP requires a Workers transport",
+        )))
     }
 
     async fn dispatch_custom(
@@ -279,6 +295,7 @@ impl Prepared {
         .await
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     async fn dispatch_native(
         &self,
         client: &Client,
@@ -344,6 +361,7 @@ async fn diagnostic(mut response: StreamedResponse) -> StreamedResponse {
             .await;
             Body::Read(body.freeze())
         }
+        #[cfg(not(target_arch = "wasm32"))]
         Body::Network(mut network, idle, _span) => {
             let mut body = BytesMut::new();
             // A diagnostic body mustn't hide a known status, or grow without a bound...
