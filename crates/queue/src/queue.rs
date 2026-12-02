@@ -391,6 +391,19 @@ impl QueueManagerInternals for QueueManager {
 }
 
 impl QueueManager {
+    /// Process a job already delivered by a push-based queue transport.
+    ///
+    /// The transport supplies the reservation and implements settlement through `ReservedJob`.
+    /// Call this inside the application context. The same runner used by `queue:work` handles
+    /// job execution, backoff, final failure, and queue events.
+    ///
+    /// # Errors
+    /// Returns an error if the connection, runner, or reservation cannot be used.
+    pub async fn process_reserved(&self, connection: &str, job: impl ReservedJob) -> Result<events::JobOutcome> {
+        let worker = worker::Worker::new(self, connection).await?;
+        Ok(worker.process(Arc::new(job)).await?.outcome)
+    }
+
     /// The default connection's name, from `config.queue.default`.
     #[must_use]
     pub fn default_connection(&self) -> &str {
