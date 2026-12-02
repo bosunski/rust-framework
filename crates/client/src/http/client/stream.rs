@@ -52,6 +52,7 @@ pub(super) enum Body {
     Transport(TransportBody, Duration, tracing::Span),
     /// The response, its idle timeout, and the request's span, which each read of the body
     /// enters so the span ends when the body does.
+    #[cfg(not(target_arch = "wasm32"))]
     Network(reqwest::Response, Duration, tracing::Span),
 }
 
@@ -59,7 +60,9 @@ impl StreamedResponse {
     pub(super) fn attach_span(&mut self, span: tracing::Span) {
         match &mut self.body {
             Body::Read(_) => {}
-            Body::Network(_, _, slot) | Body::Transport(_, _, slot) => *slot = span,
+            Body::Transport(_, _, slot) => *slot = span,
+            #[cfg(not(target_arch = "wasm32"))]
+            Body::Network(_, _, slot) => *slot = span,
         }
     }
 
@@ -125,6 +128,7 @@ impl StreamedResponse {
                 })
                 .boxed()
             }
+            #[cfg(not(target_arch = "wasm32"))]
             Body::Network(response, idle, span) => {
                 let redact_url = self.redact_url;
                 stream::try_unfold(
@@ -200,6 +204,7 @@ impl StreamedResponse {
                 }
                 body.freeze()
             }
+            #[cfg(not(target_arch = "wasm32"))]
             Body::Network(mut response, idle, span) => {
                 let mut body = BytesMut::new();
                 while let Some(chunk) = next_chunk(&mut response, idle, &span, &self.url, self.redact_url).await? {
@@ -222,7 +227,9 @@ impl StreamedResponse {
     pub(super) fn so_far(&self) -> Response {
         let body = match &self.body {
             Body::Read(body) => body.clone(),
-            Body::Network(..) | Body::Transport(..) => Bytes::new(),
+            Body::Transport(..) => Bytes::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Body::Network(..) => Bytes::new(),
         };
 
         Response::new(
@@ -275,13 +282,14 @@ async fn transport_chunk(
     chunk
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) async fn within<T>(
     limit: Duration,
     url: &Url,
     redact_url: bool,
     operation: impl Future<Output = reqwest::Result<T>>,
 ) -> Result<T, Error> {
-    within_limit(limit, url, async {
+    within_limit(limit, url, redact_url, async {
         operation
             .await
             .map_err(|error| Error::Connection(ConnectionError::new(url, redact_url, error)))
@@ -298,13 +306,14 @@ pub(super) async fn within_limit<T>(
     if limit.is_zero() {
         return operation.await;
     }
-    tokio::time::timeout(limit, operation)
+    crate::task::timeout_duration(limit, operation)
         .await
-        .map_err(|_| Error::Connection(ConnectionError::timed_out(url, redact_url)))?
+        .ok_or_else(|| Error::Connection(ConnectionError::timed_out(url, redact_url)))?
 }
 
 /// Read the next chunk of a network body, waiting up to `idle` for it, in the request's span, which
 /// records a failure.
+#[cfg(not(target_arch = "wasm32"))]
 async fn next_chunk(
     response: &mut reqwest::Response,
     idle: Duration,

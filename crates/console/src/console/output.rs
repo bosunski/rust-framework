@@ -1,9 +1,12 @@
 use std::io::{self, IsTerminal, Write};
 
 use comfy_table::{
-    Cell, ContentArrangement, Table,
+    Cell, Table,
     presets::{NOTHING, UTF8_FULL_CONDENSED},
 };
+
+#[cfg(not(target_arch = "wasm32"))]
+use comfy_table::ContentArrangement;
 
 use super::Verbosity;
 use super::color::Colors;
@@ -238,13 +241,17 @@ impl ConsoleInternals for Console {
     }
 
     fn listing(&mut self, headers: Vec<&str>, rows: impl IntoIterator<Item = Vec<Cell>>) {
-        let muted = Tone::Muted.table(self.stdout_colors());
         let mut table = Table::new();
-        table
-            .load_preset(NOTHING)
-            .force_no_tty()
-            .set_header(headers.into_iter().map(|header| Cell::new(header).fg(muted)));
+        table.load_preset(NOTHING);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let muted = Tone::Muted.table(self.stdout_colors());
+            table.force_no_tty().set_header(headers.into_iter().map(|header| Cell::new(header).fg(muted)));
+        }
+        #[cfg(target_arch = "wasm32")]
+        table.set_header(headers);
         self.fit_to_terminal(&mut table);
+        #[cfg(not(target_arch = "wasm32"))]
         if self.stdout_colors() != Colors::Plain {
             table.enforce_styling();
         }
@@ -531,6 +538,9 @@ impl Console {
 
     /// Wrap a table to the terminal's width. Tests and redirected stdout get the content's full width.
     fn fit_to_terminal(&self, table: &mut Table) {
+        #[cfg(target_arch = "wasm32")]
+        let _ = table;
+        #[cfg(not(target_arch = "wasm32"))]
         if !self.is_captured() && io::stdout().is_terminal() {
             table
                 .set_content_arrangement(ContentArrangement::Dynamic)

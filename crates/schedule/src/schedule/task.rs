@@ -9,6 +9,7 @@ use jiff::civil::{self, Time};
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ZonedDateTime, ZonedDateTimeArithmetic};
 use sha2::{Digest, Sha256};
+#[cfg(not(target_arch = "wasm32"))]
 use tokio::process::Command;
 use tokio::time::Instant;
 
@@ -632,6 +633,7 @@ impl Task {
         result
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     async fn run_action(&self, invoke: &Invoke, captured: bool) -> Result<Option<i32>> {
         let base_path = &crate::config().app.base_path;
         let mut command = match &self.action {
@@ -682,6 +684,21 @@ impl Task {
         Ok(status.code())
     }
 
+    #[cfg(target_arch = "wasm32")]
+    async fn run_action(&self, _invoke: &Invoke, _captured: bool) -> Result<Option<i32>> {
+        match &self.action {
+            Action::Call(callback) => callback().await?,
+            Action::Job(job) => (job.dispatch)(self.connection.as_deref(), self.queue.as_deref()).await?,
+            _ => {
+                return Err(crate::Error::msg(
+                    "scheduled process execution is unavailable in Workers",
+                ));
+            }
+        }
+        Ok(Some(0))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     /// Run an application command in this process, as tests do, with its output captured.
     async fn run_command_in_process(&self, name: &str, invoke: &Invoke) -> Result<Option<i32>> {
         let file = match &self.output {
@@ -764,6 +781,7 @@ pub(super) fn parse_time(value: &str) -> Result<Time, String> {
     Time::new(hour, minute, 0, 0).map_err(|error| error.to_string())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 async fn output_file(path: &Path, mode: OutputMode) -> Result<tokio::fs::File> {
     let append = matches!(mode, OutputMode::Append);
     tokio::fs::OpenOptions::new()

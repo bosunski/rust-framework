@@ -103,6 +103,10 @@ impl Client {
     /// provider, and that the transport never retries, so a queued delivery's tries are the only ones.
     #[doc(hidden)]
     pub fn for_provider() -> Self {
+        #[cfg(target_arch = "wasm32")]
+        return Self::new();
+
+        #[cfg(not(target_arch = "wasm32"))]
         Self::new().configure_transport(|transport| {
             transport
                 .redirect(reqwest::redirect::Policy::none())
@@ -320,6 +324,7 @@ impl Client {
             retry: pending.retry,
             retry_when: pending.retry_when,
             configure_transport: pending.configure_transport,
+            #[cfg(not(target_arch = "wasm32"))]
             transport: OnceLock::new(),
         })
     }
@@ -328,6 +333,7 @@ impl Client {
         !self.configure_transport.is_empty()
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn transport<'a>(&'a self, request: &'a Prepared) -> Result<&'a reqwest::Client, &'a InvalidRequest> {
         let cache = if request.configure_transport.is_empty() {
             &*self.transport
