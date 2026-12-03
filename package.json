@@ -3,5 +3,8 @@
   "private": true,
   "devDependencies": {
     "miniflare": "5.20261129.0-beta"
+  },
+  "overrides": {
+    "ws": "8.23.1"
   }
 }
