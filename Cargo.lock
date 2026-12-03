@@ -2214,7 +2214,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20fd6de4ccfcc187e38bc21cfa543cb5a302cb86a8b114eb7f0bf0dc9f8ac00f"
 dependencies = [
  "io-lifetimes 3.0.1",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2689,6 +2689,7 @@ dependencies = [
  "sha2 0.11.0",
  "sqlx",
  "sqlx-cloudflare-d1",
+ "sqlx-cloudflare-do",
  "sqlx-core",
  "tempfile",
  "thiserror",
@@ -4429,6 +4430,22 @@ name = "sqlx-cloudflare-d1"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a9d593225d84dd7d81636da7881dfe775450c8ff6734617939b7e4b4c2236896"
+dependencies = [
+ "futures-core",
+ "futures-util",
+ "js-sys",
+ "log",
+ "sqlx-cloudflare-core",
+ "sqlx-core",
+ "wasm-bindgen",
+ "worker",
+]
+
+[[package]]
+name = "sqlx-cloudflare-do"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2514183ba11e024973a8c121b008963d187ec1f8d637040161bb47a3fa5612b7"
 dependencies = [
  "futures-core",
  "futures-util",

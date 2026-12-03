@@ -230,13 +230,11 @@ impl<'m> Migrator<'m> {
     }
 
     async fn create_table(&self) -> Result<()> {
-        #[cfg(all(feature = "database-d1", target_arch = "wasm32"))]
-        if let AnyConnection::D1(connection) = &self.connection {
-            use super::Backend as _;
-            let database = sqlx_cloudflare_d1::D1::open_direct(&connection.configuration().source)?;
-            database.execute_batch([
-                super::sqlx::query("CREATE TABLE IF NOT EXISTS migrations (id INTEGER PRIMARY KEY AUTOINCREMENT, migration VARCHAR NOT NULL, batch INTEGER NOT NULL)"),
-                super::sqlx::query("CREATE UNIQUE INDEX IF NOT EXISTS migrations_migration_unique ON migrations (migration)"),
+        #[cfg(all(any(feature = "database-d1", feature = "database-do"), target_arch = "wasm32"))]
+        if self.connection.uses_atomic_migration_plan() {
+            self.connection.execute_atomic_batch([
+                self.connection.query("CREATE TABLE IF NOT EXISTS migrations (id INTEGER PRIMARY KEY AUTOINCREMENT, migration VARCHAR NOT NULL, batch INTEGER NOT NULL)"),
+                self.connection.query("CREATE UNIQUE INDEX IF NOT EXISTS migrations_migration_unique ON migrations (migration)"),
             ]).await?;
             return Ok(());
         }
@@ -370,9 +368,10 @@ impl<'m> Migrator<'m> {
     async fn run(&self, migration: &Migration, batch: i64) -> Result<bool> {
         let name = migration.name;
         let run = async {
-            #[cfg(all(feature = "database-d1", target_arch = "wasm32"))]
-            if matches!(self.connection, AnyConnection::D1(_)) && !matches!(migration.step, Step::Plan(_)) {
-                return Err(crate::error::fail("D1 migrations must use a MigrationPlan"));
+            if self.connection.uses_atomic_migration_plan() && !matches!(migration.step, Step::Plan(_)) {
+                return Err(crate::error::fail(
+                    "This database requires migrations to use a MigrationPlan",
+                ));
             }
 
             match migration.step {
@@ -405,20 +404,23 @@ impl<'m> Migrator<'m> {
     }
 
     async fn run_plan(&self, statements: Vec<String>, name: &str, batch: i64) -> Result<bool> {
-        #[cfg(all(feature = "database-d1", target_arch = "wasm32"))]
-        if let AnyConnection::D1(connection) = &self.connection {
-            use super::{Backend as _, sqlx};
-            let database = sqlx_cloudflare_d1::D1::open_direct(&connection.configuration().source)?;
-            // Claim the migration before its DDL so concurrent attempts cannot run it twice.
-            // D1 rolls back the claim along with the DDL if any statement fails.
-            let record = sqlx::query("INSERT INTO migrations (migration, batch) VALUES (?, ?)")
+        #[cfg(all(any(feature = "database-d1", feature = "database-do"), target_arch = "wasm32"))]
+        if self.connection.uses_atomic_migration_plan() {
+            let record = self
+                .connection
+                .query("INSERT INTO migrations (migration, batch) VALUES (?, ?)")
                 .bind(name)
                 .bind(batch);
-            let ddl = statements.into_iter().map(|sql| sqlx::query(AssertSqlSafe(sql)));
-            let result = database.execute_batch(std::iter::once(record).chain(ddl)).await;
+            let ddl = statements
+                .into_iter()
+                .map(|sql| self.connection.query(AssertSqlSafe(sql)));
+            let result = self
+                .connection
+                .execute_atomic_batch(std::iter::once(record).chain(ddl))
+                .await;
             return match result {
                 Ok(_) => Ok(true),
-                Err(sqlx::Error::Database(error)) if error.is_unique_violation() => {
+                Err(error) if super::is_unique_violation(&error) => {
                     let already_ran = self
                         .connection
                         .query("SELECT 1 FROM migrations WHERE migration = ?")
@@ -426,13 +428,9 @@ impl<'m> Migrator<'m> {
                         .select_one()
                         .await?
                         .is_some();
-                    if already_ran {
-                        Ok(false)
-                    } else {
-                        Err(sqlx::Error::Database(error).into())
-                    }
+                    if already_ran { Ok(false) } else { Err(error) }
                 }
-                Err(error) => Err(error.into()),
+                Err(error) => Err(error),
             };
         }
 

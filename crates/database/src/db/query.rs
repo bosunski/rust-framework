@@ -287,6 +287,25 @@ impl<'c, DB: Backend> Query<'c, DB> {
     }
 }
 
+#[cfg(all(any(feature = "database-d1", feature = "database-do"), target_arch = "wasm32"))]
+impl<DB: Backend> Query<'_, DB> {
+    pub(super) fn into_batch_statement(
+        mut self,
+        connection: &Connection<DB>,
+    ) -> Result<sqlx::query::Query<'static, DB, DB::Arguments>>
+    where
+        DB::Arguments: sqlx::IntoArguments<DB>,
+    {
+        let (info, entry, arguments) = self.start(false)?;
+        if !Arc::ptr_eq(&entry, &connection.entry) || info.joined_transaction {
+            return Err(crate::error::fail(
+                "Atomic batch statements must use the same connection outside a transaction",
+            ));
+        }
+        Ok(sqlx::query_with(self.sql, arguments))
+    }
+}
+
 /// The span of one statement: a query, or a transaction's `BEGIN`, `COMMIT`, `ROLLBACK`, or
 /// savepoint command.
 pub(super) fn span(driver: Driver, sql: &str) -> tracing::Span {
