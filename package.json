@@ -1,0 +1,7 @@
+{
+  "name": "laravel-clock-repro",
+  "private": true,
+  "devDependencies": {
+    "miniflare": "5.20261129.0-beta"
+  }
+}
