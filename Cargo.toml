@@ -154,7 +154,6 @@ laravel-vite-rust.workspace = true
 log.workspace = true
 minijinja = { workspace = true, optional = true }
 opentelemetry = { workspace = true, optional = true }
-opentelemetry-otlp = { workspace = true, optional = true }
 opentelemetry_sdk = { workspace = true, optional = true }
 percent-encoding.workspace = true
 regex.workspace = true
@@ -182,6 +181,7 @@ signal-hook.workspace = true
 all-features = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+opentelemetry-otlp = { workspace = true, optional = true }
 sqlx = { workspace = true, optional = true, features = ["runtime-tokio", "tls-rustls-ring"] }
 inertia-laravel-rust = { workspace = true, features = ["axum", "ssr"], optional = true }
 axum.workspace = true
