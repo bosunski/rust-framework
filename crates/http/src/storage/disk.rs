@@ -56,7 +56,7 @@ impl ReadFile {
 /// A custom storage backend. Paths passed to the driver have already been normalized.
 /// A write must publish the supplied contents only after the stream completes successfully.
 /// Return [`super::NotFound::into_error`] for missing files and make deletion of missing files idempotent.
-/// Directory operations, listings, and signed URLs are unavailable on custom disks.
+/// Directory operations and listings are unavailable on custom disks.
 pub trait StorageDriver: Send + Sync + 'static {
     /// Opens a file for streaming.
     fn read<'a>(&'a self, path: &'a str) -> futures_util::future::BoxFuture<'a, Result<ReadFile>>;
@@ -66,6 +66,11 @@ pub trait StorageDriver: Send + Sync + 'static {
     fn metadata<'a>(&'a self, path: &'a str) -> futures_util::future::BoxFuture<'a, Result<Metadata>>;
     /// Deletes the named file, if it exists.
     fn delete<'a>(&'a self, path: &'a str) -> futures_util::future::BoxFuture<'a, Result<()>>;
+
+    /// Generates a temporary URL for reading a normalized path, if configured for this disk.
+    fn temporary_download_url(&self, _path: &str, _expires: SystemTime) -> Result<String> {
+        Err(error::unsupported("signed downloads on this custom disk"))
+    }
 }
 
 impl fmt::Debug for ReadFile {

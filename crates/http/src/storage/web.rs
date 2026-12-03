@@ -311,7 +311,12 @@ async fn signed_request(store: &Store, path: &str, expires: SystemTime, upload: 
             #[cfg(feature = "s3")]
             Store::S3(s3) => s3.presign(path, expires, upload).await,
             Store::LaravelCloud(cloud) => cloud.presign(path, expires, upload),
-            Store::Custom(_) => Err(error::unsupported("signed URLs on custom disks")),
+            Store::Custom(driver) if !upload => Ok(SignedRequest {
+                url: driver.temporary_download_url(path, expires)?,
+                method: Method::GET,
+                headers: HeaderMap::new(),
+            }),
+            Store::Custom(_) => Err(error::unsupported("signed uploads on custom disks")),
             Store::Local(_) => Err(error::unsupported("local disks use application-signed URLs")),
         };
     };
