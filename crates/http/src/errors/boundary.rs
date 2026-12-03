@@ -136,9 +136,13 @@ where
                         Ok(Poll::Pending) => return Poll::Pending,
                         Ok(Poll::Ready(Ok(response))) => {
                             let has_extensions = !response.extensions().is_empty();
+                            #[cfg(not(target_arch = "wasm32"))]
+                            let pending_file = response.extensions().get::<PendingFile>().is_some();
+                            #[cfg(target_arch = "wasm32")]
+                            let pending_file = false;
                             if !has_extensions
                                 || (response.extensions().get::<PendingError>().is_none()
-                                    && response.extensions().get::<PendingFile>().is_none()
+                                    && !pending_file
                                     && response
                                         .extensions()
                                         .get::<crate::storage::web::PendingStorage>()
