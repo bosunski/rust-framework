@@ -171,6 +171,11 @@ pub struct MigrationPlan<'a> {
 }
 
 impl MigrationPlan<'_> {
+    /// Add one trusted SQL statement to the plan, such as a trigger definition.
+    pub fn statement(&mut self, sql: &'static str) {
+        self.statements.push(sql.to_owned());
+    }
+
     /// Add a table and its indexes using the schema builder.
     ///
     /// # Errors
@@ -295,6 +300,36 @@ impl<'m> Migrator<'m> {
             applied += usize::from(self.run(migration, batch).await?);
         }
         Ok(applied)
+    }
+
+    /// Record a planned migration that the caller has verified is already reflected in D1.
+    ///
+    /// Adoption records batch zero and runs no schema statements. Returns whether this invocation
+    /// inserted the history row.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the migration is unknown, is not a plan, or the database rejects the write.
+    #[cfg(all(feature = "database-d1", target_arch = "wasm32"))]
+    pub async fn adopt(&self, name: &str) -> Result<bool> {
+        if !matches!(
+            self.migrations.by_name().get(name).map(|migration| migration.step),
+            Some(Step::Plan(_))
+        ) {
+            return Err(crate::error::fail("only a registered migration plan can be adopted"));
+        }
+        if !matches!(self.connection, AnyConnection::D1(_)) {
+            return Err(crate::error::fail("migration adoption is available for D1"));
+        }
+
+        self.create_table().await?;
+        let inserted = self
+            .connection
+            .query("INSERT INTO migrations (migration, batch) VALUES (?, 0) ON CONFLICT (migration) DO NOTHING")
+            .bind(name)
+            .insert()
+            .await?;
+        Ok(inserted.rows_affected() == 1)
     }
 
     /// Return the recorded migrations, oldest first. If there is no `migrations` table, no
