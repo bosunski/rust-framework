@@ -83,6 +83,16 @@ pub type StepWork = Box<dyn Fn(u32) -> BoxFuture<'static, Result<String>> + Send
 pub trait StepExecutor: Send + Sync + 'static {
     /// Replay the recorded result or execute and persist an attempt using the given settings.
     fn execute(&self, name: String, options: StepOptions, work: StepWork) -> BoxFuture<'_, Result<String>>;
+
+    /// Wait for a signal addressed to this workflow instance. The engine is responsible for
+    /// persisting the result and returning it again on replay.
+    fn wait_for_event(&self, _token: String, _timeout: Option<Duration>) -> BoxFuture<'_, Result<Option<String>>> {
+        Box::pin(async {
+            Err(crate::error::fail(
+                "this external workflow executor does not support signals",
+            ))
+        })
+    }
 }
 
 #[derive(Default)]
@@ -466,8 +476,8 @@ impl Run {
     /// the name was already used, or an unnamed sleep overlaps another operation.
     fn reach(&self, kind: Kind, name: &str, unnamed_sleep: bool) -> Result<Option<Entry>> {
         let mut state = self.state();
-        if matches!(self.backend, Backend::External(_)) && kind != Kind::Step {
-            let error = crate::error::fail("this external workflow executor only supports steps");
+        if matches!(self.backend, Backend::External(_)) && !matches!(kind, Kind::Step | Kind::Wait) {
+            let error = crate::error::fail("this external workflow executor only supports steps and waits");
             return Err(state.break_with(error));
         }
         if let Some(Ending::Broken(error)) = &state.ending {
@@ -1085,6 +1095,10 @@ async fn wait<T>(wait: &Wait<'_, T>, timeout: Option<Duration>) -> Result<Option
     } = wait;
     let (run, kind) = (*run, *kind);
     let recorded = run.reach(kind, name, false)?;
+    if let Backend::External(executor) = &run.backend {
+        return executor.wait_for_event(token.as_str().to_owned(), timeout).await;
+    }
+
     if let Some(recorded) = recorded
         .as_ref()
         .filter(|recorded| recorded.status == EntryStatus::Completed)
