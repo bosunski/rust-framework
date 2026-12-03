@@ -18,6 +18,7 @@ doc = false
 
 [features]
 database-d1 = ["database", "dep:sqlx-cloudflare-d1"]
+database-do = ["database", "dep:sqlx-cloudflare-do"]
 database = ["dep:async-stream", "dep:sqlx", "dep:sqlx-core", "dep:fake", "dep:regex", "dep:tempfile", "laravel_core/database"]
 database-mysql = ["database", "dep:time", "sqlx/mysql", "laravel_core/database-mysql"]
 database-postgres = ["database", "dep:time", "sqlx/postgres", "laravel_core/database-postgres"]
@@ -59,6 +60,7 @@ tokio.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 sqlx-cloudflare-d1 = { version = "=0.2.1", optional = true }
+sqlx-cloudflare-do = { version = "=0.3.1", optional = true }
 sqlx = { workspace = true, optional = true }
 tokio = { version = "1", features = ["rt", "io-util", "macros", "sync", "time"] }
 

@@ -50,6 +50,8 @@ pub enum AnyTransaction<'c> {
     /// The D1 backend rejects starting a transaction.
     #[cfg(all(feature = "database-d1", target_arch = "wasm32"))]
     D1(Transaction<'c, sqlx_cloudflare_d1::D1>),
+    #[cfg(all(feature = "database-do", target_arch = "wasm32"))]
+    Do(Transaction<'c, sqlx_cloudflare_do::Do>),
 }
 
 native_from!(
@@ -57,7 +59,8 @@ native_from!(
     Transaction<'c, sqlx::Postgres>,
     Transaction<'c, sqlx::MySql>,
     Transaction<'c, sqlx::Sqlite>,
-    Transaction<'c, sqlx_cloudflare_d1::D1>
+    Transaction<'c, sqlx_cloudflare_d1::D1>,
+    Transaction<'c, sqlx_cloudflare_do::Do>
 );
 
 impl AnyTransaction<'_> {
