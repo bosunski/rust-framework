@@ -289,9 +289,7 @@ impl<DB: Backend> Connection<DB> {
     /// one, runs a transaction open on this connection.
     pub async fn begin(&self) -> Result<Transaction<'static, DB>> {
         if !DB::USES_POOL {
-            return Err(crate::error::fail(
-                "this database backend does not support interactive transactions",
-            ));
+            return Err(crate::error::fail(DB::INTERACTIVE_TRANSACTION_ERROR));
         }
 
         if let Some(joined) = self.joined(None)? {
