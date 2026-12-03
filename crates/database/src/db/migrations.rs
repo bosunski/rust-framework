@@ -165,6 +165,7 @@ pub enum Step {
 }
 
 /// A migration whose additive schema changes can run as one batch.
+#[derive(Debug)]
 pub struct MigrationPlan<'a> {
     connection: &'a AnyConnection,
     statements: Vec<String>,
