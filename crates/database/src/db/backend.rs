@@ -19,6 +19,8 @@ pub trait Backend: Database<Connection: Sync, Arguments: Clone> + Sync + private
     #[doc(hidden)]
     const USES_POOL: bool = true;
     #[doc(hidden)]
+    const INTERACTIVE_TRANSACTION_ERROR: &str = "this database backend does not support interactive transactions";
+    #[doc(hidden)]
     fn uncached(
         query: sqlx::query::Query<'static, Self, Self::Arguments>,
     ) -> sqlx::query::Query<'static, Self, Self::Arguments> {
@@ -335,6 +337,8 @@ mod d1 {
     impl Backend for D1 {
         const DRIVER: Driver = Driver::Sqlite;
         const USES_POOL: bool = false;
+        const INTERACTIVE_TRANSACTION_ERROR: &str = "Cloudflare D1 does not support interactive transactions. \
+                                                     Use execute_atomic_batch for statements you can prepare up front.";
 
         initialize_with_statements!();
 
