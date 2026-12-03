@@ -167,6 +167,8 @@ mod private {
     sealed!(sqlx::Sqlite);
     #[cfg(all(feature = "database-d1", target_arch = "wasm32"))]
     sealed!(sqlx_cloudflare_d1::D1);
+    #[cfg(all(feature = "database-do", target_arch = "wasm32"))]
+    sealed!(sqlx_cloudflare_do::Do);
 }
 
 fn has_scheme(url: &str, schemes: &[&str]) -> bool {
@@ -472,7 +474,7 @@ pub use d1::D1Connections;
 mod durable {
     use sqlx_cloudflare_do::{Do, DoConnectOptions, DoConnection, DoQueryResult};
 
-    use super::{Backend, Driver, Error, Path, Result, Source, connect_options, private};
+    use super::{Backend, Driver, Error, Path, Result, Source, connect_options};
 
     type Connect = dyn Fn(&str) -> Result<DoConnection> + Send + Sync;
 
@@ -485,8 +487,6 @@ mod durable {
             Self(Box::new(factory))
         }
     }
-
-    impl private::Sealed for Do {}
 
     impl Backend for Do {
         const DRIVER: Driver = Driver::Sqlite;
