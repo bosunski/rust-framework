@@ -301,9 +301,7 @@ impl<DB: Backend> Connection<DB> {
     /// it's compiled in this crate once per backend, like [`Transaction::begin_level`].
     pub(super) async fn begin_transaction(&self) -> Result<Transaction<'static, DB>> {
         if !DB::USES_POOL {
-            return Err(crate::error::fail(
-                "this database backend does not support interactive transactions",
-            ));
+            return Err(crate::error::fail(DB::INTERACTIVE_TRANSACTION_ERROR));
         }
 
         if let Some(joined) = self.joined(None)? {
