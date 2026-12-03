@@ -374,3 +374,70 @@ mod d1 {
 
 #[cfg(all(feature = "database-d1", target_arch = "wasm32"))]
 pub use d1::D1Connections;
+
+#[cfg(all(feature = "database-do", target_arch = "wasm32"))]
+mod durable {
+    use sqlx_cloudflare_do::{Do, DoConnectOptions, DoConnection, DoQueryResult};
+
+    use super::{Backend, Driver, Error, Path, Result, Source, connect_options, private};
+
+    type Connect = dyn Fn(&str) -> Result<DoConnection> + Send + Sync;
+
+    /// Opens Do connections supplied by the application's runtime.
+    pub struct DoConnections(Box<Connect>);
+
+    impl DoConnections {
+        /// Register a factory that resolves the binding name for each connection.
+        pub fn new(factory: impl Fn(&str) -> Result<DoConnection> + Send + Sync + 'static) -> Self {
+            Self(Box::new(factory))
+        }
+    }
+
+    impl private::Sealed for Do {}
+
+    impl Backend for Do {
+        const DRIVER: Driver = Driver::Sqlite;
+        const USES_POOL: bool = false;
+
+        initialize_with_statements!();
+
+        fn open_direct(source: &Source) -> Result<DoConnection> {
+            let name = match source {
+                Source::Url(url) => url.strip_prefix("do://").filter(|name| !name.is_empty()),
+                _ => None,
+            }
+            .ok_or_else(|| crate::error::fail("A Durable Object SQL connection requires do://NAME"))?;
+            use crate::context::{Context, Internals as _};
+
+            let factories = Context::current()
+                .and_then(|context| context.services().built::<DoConnections>())
+                .ok_or_else(|| {
+                    crate::error::fail("Durable Object SQL needs a DoConnections instance from the active object")
+                })?;
+            (factories.0)(name)
+        }
+
+        fn native(_: &Source) -> Option<&DoConnectOptions> {
+            None
+        }
+
+        fn options(source: &Source, _: &Path, _: Option<&str>) -> Result<DoConnectOptions> {
+            connect_options::<Self>(source)
+        }
+
+        fn rows_affected(result: &DoQueryResult) -> u64 {
+            result.rows_affected()
+        }
+
+        fn last_insert_id(result: &DoQueryResult) -> Result<Option<i64>> {
+            Ok(Some(result.last_insert_rowid()))
+        }
+
+        fn retryable(_: &Error) -> bool {
+            false
+        }
+    }
+}
+
+#[cfg(all(feature = "database-do", target_arch = "wasm32"))]
+pub use durable::DoConnections;

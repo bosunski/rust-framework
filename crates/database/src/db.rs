@@ -44,6 +44,8 @@ use self::routing::RoutingState;
 pub use self::backend::Backend;
 #[cfg(all(feature = "database-d1", target_arch = "wasm32"))]
 pub use self::backend::D1Connections;
+#[cfg(all(feature = "database-do", target_arch = "wasm32"))]
+pub use self::backend::DoConnections;
 pub use self::builder::{
     Builder, Condition, Direction, Expr, InOrderOfColumn, IntoColumn, IntoCondition, IntoExpr, IntoList, IntoRows,
     IntoSelections, IntoUpdates, MultipleRecordsFound, Order, OrderColumn, Raw, RecordNotFound, Search, Selection,

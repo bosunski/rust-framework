@@ -152,7 +152,10 @@ fn decode_error(index: usize, error: impl Into<sqlx::error::BoxDynError>) -> sql
 /// `23:17:41.123456`, `1999-12-31 23:17:41.5`, and `2024-02-29T17:47:41+00:00`, with 0, 3, 6, or 9
 /// fractional digits. Reads also accept a `T` or space between the date and time, minutes without
 /// seconds, and a `Z` or `+hh:mm` offset, which a timestamp applies and the others ignore.
-#[cfg(any(feature = "database-sqlite", all(feature = "database-d1", target_arch = "wasm32")))]
+#[cfg(any(
+    feature = "database-sqlite",
+    all(any(feature = "database-d1", feature = "database-do"), target_arch = "wasm32")
+))]
 pub(super) mod sqlite {
     use std::fmt::Write as _;
 
@@ -314,6 +317,8 @@ pub(super) mod sqlite {
     temporal_row!(sqlx::sqlite::SqliteRow);
     #[cfg(all(feature = "database-d1", target_arch = "wasm32"))]
     temporal_row!(sqlx_cloudflare_d1::D1Row);
+    #[cfg(all(feature = "database-do", target_arch = "wasm32"))]
+    temporal_row!(sqlx_cloudflare_do::DoRow);
 
     fn julian(day: f64) -> Result<(i64, u32)> {
         let timestamp = (day - 2_440_587.5) * 86_400.0;

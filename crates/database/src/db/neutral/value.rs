@@ -298,7 +298,7 @@ impl From<&&ZonedDateTime> for Value<'_> {
 #[cfg(any(
     feature = "database-postgres",
     feature = "database-sqlite",
-    all(feature = "database-d1", target_arch = "wasm32")
+    all(any(feature = "database-d1", feature = "database-do"), target_arch = "wasm32")
 ))]
 #[derive(Debug)]
 pub(super) struct SignedInteger(pub u64);
@@ -306,7 +306,7 @@ pub(super) struct SignedInteger(pub u64);
 #[cfg(any(
     feature = "database-postgres",
     feature = "database-sqlite",
-    all(feature = "database-d1", target_arch = "wasm32")
+    all(any(feature = "database-d1", feature = "database-do"), target_arch = "wasm32")
 ))]
 impl<DB: sqlx::Database> sqlx::Type<DB> for SignedInteger
 where
@@ -320,7 +320,7 @@ where
 #[cfg(any(
     feature = "database-postgres",
     feature = "database-sqlite",
-    all(feature = "database-d1", target_arch = "wasm32")
+    all(any(feature = "database-d1", feature = "database-do"), target_arch = "wasm32")
 ))]
 impl<'q, DB: sqlx::Database> sqlx::Encode<'q, DB> for SignedInteger
 where
