@@ -1,23 +1,33 @@
+#[cfg(not(target_arch = "wasm32"))]
 use std::collections::HashMap;
 
 use opentelemetry::KeyValue;
 use opentelemetry::trace::TracerProvider;
+#[cfg(not(target_arch = "wasm32"))]
 use opentelemetry_otlp::{WithExportConfig, WithHttpConfig};
+#[cfg(not(target_arch = "wasm32"))]
 use opentelemetry_sdk::Resource;
+#[cfg(not(target_arch = "wasm32"))]
 use opentelemetry_sdk::resource::TelemetryResourceDetector;
-use opentelemetry_sdk::trace::{Sampler, SdkTracerProvider};
+#[cfg(not(target_arch = "wasm32"))]
+use opentelemetry_sdk::trace::Sampler;
+use opentelemetry_sdk::trace::SdkTracerProvider;
 use tracing::Level;
 use tracing_subscriber::Layer;
 use tracing_subscriber::filter::{FilterExt, filter_fn};
 
-use super::logging::{BoxedLayer, LoggingError};
-use crate::config::{self, Config};
+#[cfg(not(target_arch = "wasm32"))]
+use super::logging::LoggingError;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::config;
+use crate::config::Config;
 use crate::foundation::telemetry;
 
 /// The provider for the exporter that the `OTEL_*` variables configure, if they
 /// set an endpoint. Transport variables that the framework doesn't model itself,
 /// such as `OTEL_EXPORTER_OTLP_TIMEOUT`, are read by the SDK from the process's
 /// environment.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn exporter(config: &Config) -> Result<Option<SdkTracerProvider>, LoggingError> {
     let otel = &config.opentelemetry;
     let Some(endpoint) = &otel.endpoint else {
@@ -49,6 +59,7 @@ pub(super) fn exporter(config: &Config) -> Result<Option<SdkTracerProvider>, Log
 
 /// The service's resource, from the config alone, so the process's own `OTEL_*` variables can't
 /// disagree with the application's environment.
+#[cfg(not(target_arch = "wasm32"))]
 fn service_resource(config: &Config) -> Resource {
     let otel = &config.opentelemetry;
     let service_name = otel
@@ -73,6 +84,7 @@ fn service_resource(config: &Config) -> Resource {
         .build()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn sampler(sampler: config::opentelemetry::Sampler) -> Sampler {
     use config::opentelemetry::Sampler as Configured;
 
@@ -86,7 +98,10 @@ fn sampler(sampler: config::opentelemetry::Sampler) -> Sampler {
     }
 }
 
-pub(super) fn layer(provider: &SdkTracerProvider, config: &Config) -> BoxedLayer {
+pub(super) fn layer(
+    provider: &SdkTracerProvider,
+    config: &Config,
+) -> Box<dyn Layer<tracing_subscriber::Registry> + Send + Sync> {
     let spans = filter_fn(|metadata| metadata.is_span() && *metadata.level() <= Level::DEBUG);
     let events = config.logging.level.filter().and(filter_fn(|metadata| {
         metadata.is_event() && exports_as_written(metadata)
@@ -106,6 +121,15 @@ pub(super) fn layer(provider: &SdkTracerProvider, config: &Config) -> BoxedLayer
         .with_filter(spans.or(events).and(not_the_sdk))
         .and_then(FrameworkEvents.with_filter(framework_spans.or(framework_events)))
         .boxed()
+}
+
+impl super::Application {
+    /// Creates an invocation-scoped subscriber that exports Laravel traces through the given provider.
+    pub fn trace_dispatch(&self, provider: &SdkTracerProvider) -> tracing::Dispatch {
+        use tracing_subscriber::prelude::*;
+
+        tracing::Dispatch::new(tracing_subscriber::registry().with(layer(provider, self.config())))
+    }
 }
 
 /// Whether a log line inside a span goes to OpenTelemetry's layer as it is: only the
@@ -279,6 +303,7 @@ impl tracing::field::Visit for EventFields<'_> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn shut_down(provider: &SdkTracerProvider) {
     if let Err(error) = provider.shutdown() {
         crate::foundation::telemetry::logging(

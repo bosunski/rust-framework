@@ -13,8 +13,10 @@ use tower::{Layer, Service};
 
 use super::report::PendingError;
 use super::{ErrorHandler, Handled, append_missing, panic};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::error::abort;
 use crate::http::Request;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::http::file::PendingFile;
 
 #[cfg(feature = "inertia")]
@@ -115,6 +117,7 @@ where
 }
 
 async fn serve_pending_file(mut response: Response, request: &http::request::Parts) -> Response {
+    #[cfg(not(target_arch = "wasm32"))]
     if let Some(PendingFile(file)) = response.extensions_mut().remove::<PendingFile>() {
         let request = axum::extract::Request::from_parts(request.clone(), Body::empty());
 
