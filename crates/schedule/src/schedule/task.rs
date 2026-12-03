@@ -584,7 +584,11 @@ impl Task {
         Ok(true)
     }
 
-    pub(super) async fn execute(&self, invoke: &Invoke, captured: bool) -> TaskResult {
+    pub(super) fn supports_tick(&self) -> bool {
+        matches!(self.action, Action::Call(_) | Action::Job(_)) && self.repeat_seconds.is_none()
+    }
+
+    pub(super) async fn execute(&self, invoke: Option<&Invoke>, captured: bool) -> TaskResult {
         let started = Instant::now();
         let outcome = panic::catch(async {
             for before in &self.before {
@@ -634,7 +638,7 @@ impl Task {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    async fn run_action(&self, invoke: &Invoke, captured: bool) -> Result<Option<i32>> {
+    async fn run_action(&self, invoke: Option<&Invoke>, captured: bool) -> Result<Option<i32>> {
         let base_path = &crate::config().app.base_path;
         let mut command = match &self.action {
             Action::Call(callback) => {
@@ -645,7 +649,10 @@ impl Task {
                 (job.dispatch)(self.connection.as_deref(), self.queue.as_deref()).await?;
                 return Ok(Some(0));
             }
-            Action::Command(name) if captured => return self.run_command_in_process(name, invoke).await,
+            Action::Command(name) if captured => {
+                let invoke = invoke.ok_or_else(|| crate::error::fail("scheduled commands need the console runner"))?;
+                return self.run_command_in_process(name, invoke).await;
+            }
             Action::Command(name) => {
                 let mut command = Command::new(std::env::current_exe()?);
                 command.arg("--no-interaction").arg(name).args(&self.arguments);
@@ -685,7 +692,7 @@ impl Task {
     }
 
     #[cfg(target_arch = "wasm32")]
-    async fn run_action(&self, _invoke: &Invoke, _captured: bool) -> Result<Option<i32>> {
+    async fn run_action(&self, _invoke: Option<&Invoke>, _captured: bool) -> Result<Option<i32>> {
         match &self.action {
             Action::Call(callback) => callback().await?,
             Action::Job(job) => (job.dispatch)(self.connection.as_deref(), self.queue.as_deref()).await?,
