@@ -544,6 +544,29 @@ impl QueueManager {
         self.created.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Whether this job is present in the application's failed-job store.
+    #[cfg(feature = "database")]
+    pub async fn has_failed_job(&self, id: JobId) -> Result<bool> {
+        let Some(failed) = self.failed()? else {
+            return Ok(false);
+        };
+        Ok(failed.find(id).await?.is_some())
+    }
+
+    /// Requeue a recorded failure using the same operation as `queue:retry`.
+    /// Returns false if the failed job is no longer present.
+    #[cfg(feature = "database")]
+    pub async fn retry_failed_job(&self, id: JobId) -> Result<bool> {
+        let Some(failed) = self.failed()? else {
+            return Ok(false);
+        };
+        let Some(job) = failed.find(id).await? else {
+            return Ok(false);
+        };
+        commands::failed::retry_job(self, &failed, &job).await?;
+        Ok(true)
+    }
+
     #[cfg(feature = "database")]
     pub(crate) fn failed(&self) -> Result<Option<database::Failed>> {
         match &self.config.failed {
