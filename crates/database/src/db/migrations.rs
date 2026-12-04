@@ -92,6 +92,28 @@ impl Migrations {
         self
     }
 
+    /// Select the migrations for one connection. Untargeted migrations belong to the default
+    /// connection. A named target matches the connection exactly.
+    #[must_use]
+    pub fn for_connection(&self, name: &str, is_default: bool) -> Self {
+        Self {
+            migrations: self
+                .migrations
+                .iter()
+                .copied()
+                .filter(|migration| migration.connection.map_or(is_default, |target| target == name))
+                .collect(),
+            builds: self.builds.clone(),
+            unit_tests: self.unit_tests,
+        }
+    }
+
+    /// Whether this catalog explicitly targets any named connections.
+    #[must_use]
+    pub fn has_connection_targets(&self) -> bool {
+        self.migrations.iter().any(|migration| migration.connection.is_some())
+    }
+
     #[doc(hidden)]
     #[must_use]
     pub fn __new(build: u64, unit_tests: bool, migrations: Vec<Migration>) -> Self {
@@ -137,13 +159,25 @@ impl Migrations {
 pub struct Migration {
     name: &'static str,
     step: Step,
+    connection: Option<&'static str>,
 }
 
 impl Migration {
     #[doc(hidden)]
     #[must_use]
     pub const fn __new(name: &'static str, step: Step) -> Self {
-        Self { name, step }
+        Self {
+            name,
+            step,
+            connection: None,
+        }
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn __on_connection(mut self, connection: Option<&'static str>) -> Self {
+        self.connection = connection;
+        self
     }
 }
 

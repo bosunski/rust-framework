@@ -212,7 +212,9 @@ impl MigrateOptions {
             return Ok(1);
         }
 
-        let migrator = migrator(manager, self.database.as_deref(), migrations)?;
+        let connection = connection(manager, self.database.as_deref())?;
+        let migrations = selected_migrations(manager, migrations, connection.name());
+        let migrator = Migrator::new(connection, &migrations);
         on_database(manager, self.database, async {
             if !create_missing_database(manager, &migrator, self.force, console).await? {
                 return Ok(1);
@@ -292,7 +294,9 @@ impl Status {
         dumps: Inject<SchemaDumps>,
         console: &mut Console,
     ) -> Result<()> {
-        let migrator = migrator(&manager, self.database.as_deref(), &migrations)?;
+        let connection = connection(&manager, self.database.as_deref())?;
+        let migrations = selected_migrations(&manager, &migrations, connection.name());
+        let migrator = Migrator::new(connection, &migrations);
         #[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
         if let Some(missing) = migrator.missing_database().await? {
             return Err(crate::error::fail(format!(
@@ -500,9 +504,11 @@ async fn migrate(
     Ok(())
 }
 
-fn migrator<'m>(manager: &DatabaseManager, database: Option<&str>, migrations: &'m Migrations) -> Result<Migrator<'m>> {
-    let connection = connection(manager, database)?;
-    Ok(Migrator { connection, migrations })
+fn selected_migrations(manager: &DatabaseManager, migrations: &Migrations, connection: &str) -> Migrations {
+    if migrations.has_connection_targets() {
+        return migrations.for_connection(connection, connection == manager.default_connection_name());
+    }
+    migrations.clone()
 }
 
 /// The `--database` connection, or the default one.

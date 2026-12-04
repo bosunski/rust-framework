@@ -30,9 +30,20 @@ pub(crate) fn expand(literal: LitStr) -> syn::Result<TokenStream> {
             continue;
         };
 
-        let (step, wrapper) = match migrate(name, &source.items).map_err(error)? {
-            Migrate::Function(function) => step(name, function, &module)?,
-            Migrate::Macro => transaction_step(&module, &format_ident!("migrate")),
+        let (step, wrapper, connection) = match migrate(name, &source.items).map_err(error)? {
+            Migrate::Function(function) => {
+                let (step, wrapper) = step(name, function, &module)?;
+                let target = migration_connection(&function.attrs)?;
+                (
+                    step,
+                    wrapper,
+                    target.map_or_else(|| quote! { None }, |name| quote! { Some(#name) }),
+                )
+            }
+            Migrate::Macro => {
+                let (step, wrapper) = transaction_step(&module, &format_ident!("migrate"));
+                (step, wrapper, quote! { None })
+            }
         };
 
         modules.push(quote! {
@@ -42,7 +53,7 @@ pub(crate) fn expand(literal: LitStr) -> syn::Result<TokenStream> {
                 #wrapper
             }
         });
-        migrations.push(quote! { ::laravel::db::__Migration::__new(#name, #step) });
+        migrations.push(quote! { ::laravel::db::__Migration::__new(#name, #step).__on_connection(#connection) });
     }
 
     if unparsed {
@@ -92,6 +103,40 @@ fn files(directory: &Path) -> Result<Vec<(String, PathBuf)>, String> {
     files.sort();
 
     Ok(files)
+}
+
+pub(crate) fn connection_target(input: syn::parse::ParseStream<'_>) -> syn::Result<LitStr> {
+    let key: Ident = input.parse()?;
+    if key != "connection" {
+        return Err(syn::Error::new(key.span(), "expected `connection = \"name\"`"));
+    }
+    input.parse::<syn::Token![=]>()?;
+    let name: LitStr = input.parse()?;
+    if name.value().trim().is_empty() {
+        return Err(syn::Error::new(name.span(), "migration connection must not be empty"));
+    }
+    Ok(name)
+}
+
+fn migration_connection(attributes: &[syn::Attribute]) -> syn::Result<Option<LitStr>> {
+    let mut connection = None;
+    for attr in attributes {
+        if attr
+            .path()
+            .segments
+            .last()
+            .is_some_and(|segment| segment.ident == "migration")
+        {
+            if connection.is_some() {
+                return Err(syn::Error::new_spanned(
+                    attr,
+                    "a migration can target only one connection",
+                ));
+            }
+            connection = Some(attr.parse_args_with(connection_target)?);
+        }
+    }
+    Ok(connection)
 }
 
 /// Where a migration's `migrate` function comes from.

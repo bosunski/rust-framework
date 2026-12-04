@@ -112,6 +112,9 @@ pub use laravel_database::model::Embed;
 /// shows.
 pub use laravel_rust_database_macros::migrations;
 
+/// Mark a migration function for a named connection.
+pub use laravel_rust_database_macros::migration;
+
 /// Compile a directory's schema dumps into the binary, returning [`SchemaDumps`].
 ///
 /// The path is relative to the crate's `Cargo.toml`. The macro embeds each

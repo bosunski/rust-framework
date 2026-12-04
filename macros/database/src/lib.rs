@@ -59,6 +59,14 @@ pub fn migrations(input: TokenStream) -> TokenStream {
     expand(input, migrations::expand)
 }
 
+#[proc_macro_attribute]
+pub fn migration(args: TokenStream, input: TokenStream) -> TokenStream {
+    if let Err(error) = syn::parse::Parser::parse(migrations::connection_target, args) {
+        return error.into_compile_error().into();
+    }
+    input
+}
+
 #[proc_macro]
 pub fn cache_tables(input: TokenStream) -> TokenStream {
     expand(input, |Nothing| Ok(tables::cache()))

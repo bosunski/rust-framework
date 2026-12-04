@@ -225,6 +225,12 @@ Migrations run against your default connection unless you pass `--database` to `
 laravel migrate --database reporting
 ```
 
+To keep migrations for several connections in one directory, mark a migration's
+`migrate` function with `#[laravel::db::migration(connection = "reporting")]`.
+Once a catalog has a targeted migration, an unmarked migration belongs to the
+default connection and a marked migration runs only on its named connection.
+Catalogs without targets can still be run against any connection with `--database`.
+
 <a name="running-migrations-in-production"></a>
 ### Running migrations in production
 

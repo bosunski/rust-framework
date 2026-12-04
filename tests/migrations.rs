@@ -715,3 +715,30 @@ async fn migrate_fails_fast_when_the_database_server_is_not_running() -> laravel
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn migrate_and_status_select_only_the_requested_connection() -> laravel::Result<()> {
+    let catalog = db::migrations!("tests/fixtures/migrations/connection-targets");
+    let app = application("local", [catalog]);
+
+    app.command("migrate").await.assert_successful();
+    app.command("migrate --database=reporting").await.assert_successful();
+
+    assert_eq!(schema(&app, "primary").await?, ["migrations", "primary_records"]);
+    assert_eq!(schema(&app, "reporting").await?, ["migrations", "reports"]);
+
+    let status = app.command("migrate:status --database=reporting").await;
+    status
+        .assert_successful()
+        .assert_output_contains("2026_01_01_000001_create_reports");
+    assert!(!status.output().contains("2026_01_01_000000_create_primary_records"));
+    assert_eq!(
+        recorded(&app, "primary").await?,
+        ran(&[("2026_01_01_000000_create_primary_records", 1)])
+    );
+    assert_eq!(
+        recorded(&app, "reporting").await?,
+        ran(&[("2026_01_01_000001_create_reports", 1)])
+    );
+    Ok(())
+}

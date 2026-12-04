@@ -195,6 +195,9 @@ pub use laravel_rust_database_macros::Json;
 /// Compile a directory of migrations into the binary. The `laravel-rust` package documents this
 /// macro as `laravel::db::migrations!`.
 pub use laravel_rust_database_macros::migrations;
+
+/// Mark a migration function for a named connection.
+pub use laravel_rust_database_macros::migration;
 /// Build a raw SQL query that binds the values it captures, returning an [`AnyQuery`] or [`Query`].
 ///
 /// `{value}` or `{user.id}` binds a borrowed value. `{...values}` or `{...user.roles}` binds each
