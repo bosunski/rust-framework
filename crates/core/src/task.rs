@@ -156,7 +156,11 @@ pub fn timeout<F: IntoFuture>(
 /// # }
 /// ```
 pub fn sleep(span: impl Into<ZonedDateTimeArithmetic>) -> impl Future<Output = ()> + Send + Sync + 'static {
-    let duration = crate::clock::exact_duration(span);
+    sleep_duration(crate::clock::exact_duration(span))
+}
+
+#[doc(hidden)]
+pub fn sleep_duration(duration: Duration) -> impl Future<Output = ()> + Send + Sync + 'static {
     #[cfg(not(target_arch = "wasm32"))]
     return tokio::time::sleep(duration);
 

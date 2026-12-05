@@ -69,7 +69,106 @@ pub trait Backend: Database<Connection: Sync, Arguments: Clone> + Sync + private
 }
 
 mod private {
-    pub trait Sealed {}
+    use futures_util::future::BoxFuture;
+
+    use super::Backend;
+    use crate::db::connection::Side;
+    use crate::db::pools::Lease;
+    use crate::db::query::{Operation, Outcome};
+    use crate::db::{Connection, Query, Transaction};
+    use crate::{Error, Result};
+
+    /// Seals [`Backend`], and holds the methods only this crate calls, which `laravel` can't export.
+    pub trait Sealed {
+        /// Run a query. Each backend's implementation is concrete, so this crate compiles the pool and
+        /// connection code a query reaches once per backend, rather than every crate that runs a query
+        /// compiling its own copy.
+        fn run_operation<'c>(query: Query<'c, Self>, operation: Operation) -> BoxFuture<'c, Result<Outcome<Self>>>
+        where
+            Self: Backend;
+
+        /// Acquire a pooled connection, compiled in this crate once per backend like [`Self::run_operation`].
+        fn acquire_from<'a>(connection: &'a Connection<Self>, side: Side<'a>) -> BoxFuture<'a, Result<Lease<Self>>>
+        where
+            Self: Backend;
+
+        /// Begin a transaction, compiled in this crate once per backend like [`Self::run_operation`].
+        fn begin_root(connection: &Connection<Self>) -> BoxFuture<'_, Result<Transaction<'static, Self>>>
+        where
+            Self: Backend;
+
+        /// Begin a savepoint inside `transaction`.
+        fn begin_savepoint<'t>(
+            transaction: &'t mut Transaction<'_, Self>,
+        ) -> BoxFuture<'t, Result<Transaction<'t, Self>>>
+        where
+            Self: Backend;
+
+        /// Commit `transaction` or release its savepoint.
+        fn commit_level(transaction: Transaction<'_, Self>) -> BoxFuture<'_, Result<()>>
+        where
+            Self: Backend;
+
+        /// Roll back `transaction` after `error`, which ended its closure, when there is one.
+        fn roll_back_level<'a>(
+            transaction: Transaction<'a, Self>,
+            error: Option<&'a Error>,
+        ) -> BoxFuture<'a, Result<()>>
+        where
+            Self: Backend;
+    }
+
+    macro_rules! sealed {
+        ($backend:ty) => {
+            impl Sealed for $backend {
+                fn run_operation<'c>(
+                    query: Query<'c, Self>,
+                    operation: Operation,
+                ) -> BoxFuture<'c, Result<Outcome<Self>>> {
+                    Box::pin(query.run_operation(operation))
+                }
+
+                fn acquire_from<'a>(
+                    connection: &'a Connection<Self>,
+                    side: Side<'a>,
+                ) -> BoxFuture<'a, Result<Lease<Self>>> {
+                    Box::pin(connection.acquire_from_pools(side))
+                }
+
+                fn begin_root(connection: &Connection<Self>) -> BoxFuture<'_, Result<Transaction<'static, Self>>> {
+                    Box::pin(connection.begin_transaction())
+                }
+
+                fn begin_savepoint<'t>(
+                    transaction: &'t mut Transaction<'_, Self>,
+                ) -> BoxFuture<'t, Result<Transaction<'t, Self>>> {
+                    Box::pin(transaction.begin_level())
+                }
+
+                fn commit_level(transaction: Transaction<'_, Self>) -> BoxFuture<'_, Result<()>> {
+                    Box::pin(transaction.commit_level())
+                }
+
+                fn roll_back_level<'a>(
+                    transaction: Transaction<'a, Self>,
+                    error: Option<&'a Error>,
+                ) -> BoxFuture<'a, Result<()>> {
+                    Box::pin(transaction.roll_back(error))
+                }
+            }
+        };
+    }
+
+    #[cfg(feature = "database-postgres")]
+    sealed!(sqlx::Postgres);
+    #[cfg(feature = "database-mysql")]
+    sealed!(sqlx::MySql);
+    #[cfg(feature = "database-sqlite")]
+    sealed!(sqlx::Sqlite);
+    #[cfg(all(feature = "database-d1", target_arch = "wasm32"))]
+    sealed!(sqlx_cloudflare_d1::D1);
+    #[cfg(all(feature = "database-do", target_arch = "wasm32"))]
+    sealed!(sqlx_cloudflare_do::Do);
 }
 
 fn has_scheme(url: &str, schemes: &[&str]) -> bool {
@@ -135,8 +234,6 @@ macro_rules! initialize_with_statements {
 }
 
 #[cfg(feature = "database-postgres")]
-impl private::Sealed for sqlx::Postgres {}
-#[cfg(feature = "database-postgres")]
 impl Backend for sqlx::Postgres {
     const DRIVER: Driver = Driver::Postgres;
 
@@ -176,8 +273,6 @@ impl Backend for sqlx::Postgres {
     }
 }
 
-#[cfg(feature = "database-mysql")]
-impl private::Sealed for sqlx::MySql {}
 #[cfg(feature = "database-mysql")]
 impl Backend for sqlx::MySql {
     const DRIVER: Driver = Driver::MySql;
@@ -226,8 +321,6 @@ impl Backend for sqlx::MySql {
     }
 }
 
-#[cfg(feature = "database-sqlite")]
-impl private::Sealed for sqlx::Sqlite {}
 #[cfg(feature = "database-sqlite")]
 impl Backend for sqlx::Sqlite {
     const DRIVER: Driver = Driver::Sqlite;
@@ -318,7 +411,7 @@ fn sqlite_url_options(url: &str) -> Result<sqlx::sqlite::SqliteConnectOptions> {
 mod d1 {
     use sqlx_cloudflare_d1::{D1, D1ConnectOptions, D1Connection, D1QueryResult};
 
-    use super::{Backend, Driver, Error, Path, Result, Source, connect_options, private};
+    use super::{Backend, Driver, Error, Path, Result, Source, connect_options};
 
     type Connect = dyn Fn(&str) -> Result<D1Connection> + Send + Sync;
 
@@ -331,8 +424,6 @@ mod d1 {
             Self(Box::new(factory))
         }
     }
-
-    impl private::Sealed for D1 {}
 
     impl Backend for D1 {
         const DRIVER: Driver = Driver::Sqlite;
@@ -383,7 +474,7 @@ pub use d1::D1Connections;
 mod durable {
     use sqlx_cloudflare_do::{Do, DoConnectOptions, DoConnection, DoQueryResult};
 
-    use super::{Backend, Driver, Error, Path, Result, Source, connect_options, private};
+    use super::{Backend, Driver, Error, Path, Result, Source, connect_options};
 
     type Connect = dyn Fn(&str) -> Result<DoConnection> + Send + Sync;
 
@@ -396,8 +487,6 @@ mod durable {
             Self(Box::new(factory))
         }
     }
-
-    impl private::Sealed for Do {}
 
     impl Backend for Do {
         const DRIVER: Driver = Driver::Sqlite;
