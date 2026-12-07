@@ -149,7 +149,10 @@ impl Invocation {
                 let overlap = match panic::catch(self.admit(index)).await {
                     Ok(Admission::Admitted(overlap)) => overlap,
                     Ok(Admission::Skipped) => {
-                        return Ok(AttemptOutcome { progress: None, failed: emit(ScheduledTaskSkipped { task: task.info() }).await });
+                        return Ok(AttemptOutcome {
+                            progress: None,
+                            failed: emit(ScheduledTaskSkipped { task: task.info() }).await,
+                        });
                     }
                     Err(error) => {
                         let span = task_span();
@@ -163,7 +166,10 @@ impl Invocation {
                         };
                         return async {
                             Context::expect("scheduled filter failure").report_rendered(&error);
-                            Ok(AttemptOutcome { progress: Some(fail(result).await), failed: true })
+                            Ok(AttemptOutcome {
+                                progress: Some(fail(result).await),
+                                failed: true,
+                            })
                         }
                         .instrument(span)
                         .await;
@@ -186,7 +192,10 @@ impl Invocation {
                     failed |= emit(ScheduledTaskFinished { result: result.clone() }).await;
                     if let Some(error) = &result.error {
                         crate::foundation::telemetry::fail(&span, error);
-                        return Ok(AttemptOutcome { progress: Some(fail(result).await), failed: true });
+                        return Ok(AttemptOutcome {
+                            progress: Some(fail(result).await),
+                            failed: true,
+                        });
                     }
                     if failed {
                         // A failed listener has no reason of its own...
@@ -200,7 +209,10 @@ impl Invocation {
                         name: result.task.name.clone(),
                         duration: result.duration.into(),
                     };
-                    Ok(AttemptOutcome { progress: Some(progress), failed })
+                    Ok(AttemptOutcome {
+                        progress: Some(progress),
+                        failed,
+                    })
                 }
                 .instrument(task_span())
                 .await

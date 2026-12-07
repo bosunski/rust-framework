@@ -38,6 +38,7 @@ pub mod mail;
 #[doc(hidden)]
 pub mod notification;
 pub mod numeric;
+mod platform_clock;
 pub mod str;
 pub mod stream;
 pub mod task;
