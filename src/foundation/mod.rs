@@ -24,7 +24,7 @@ pub(crate) mod logging;
 #[cfg(target_arch = "wasm32")]
 #[path = "worker_logging.rs"]
 pub(crate) mod logging;
-#[cfg(feature = "opentelemetry")]
+#[cfg(all(feature = "opentelemetry", not(target_arch = "wasm32")))]
 pub(crate) mod opentelemetry;
 mod provider;
 mod providers;
