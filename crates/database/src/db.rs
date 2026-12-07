@@ -63,13 +63,15 @@ pub use self::diagnostics::{
     Binding, QueryError, QueryInfo, is_check_violation, is_foreign_key_violation, is_lost_connection,
     is_unique_violation,
 };
+#[cfg(feature = "database-external-sqlite")]
+pub use self::driver::external_sqlite::{SqliteBinding, SqliteCell, SqliteResponse, SqliteStatement};
 pub use self::driver::{DatabaseError, ErrorKind, ServerError};
 pub use self::json::{Json, JsonElement};
 pub use self::literal::Literal;
-pub use self::migrations::Migrations;
 pub use self::migrations::schema_dump::SchemaDumps;
 #[doc(hidden)]
 pub use self::migrations::{Migration as __Migration, Step as __Step, StepFuture as __StepFuture};
+pub use self::migrations::{MigrationPlan, Migrations, Migrator};
 pub(crate) use self::query::RowReader;
 pub use self::query::{Query, QueryResult, ResultSet};
 #[doc(hidden)]
@@ -135,6 +137,8 @@ struct Entry {
     driver: Driver,
     config: ConnectionConfig,
     base_path: PathBuf,
+    #[cfg(feature = "database-external-sqlite")]
+    external_sqlite: Option<driver::external_sqlite::ExternalSqlite>,
     pools: Mutex<Arc<Pools>>,
     diagnostics: Arc<Diagnostics>,
     global_diagnostics: Arc<Diagnostics>,
@@ -161,6 +165,8 @@ impl Entry {
             driver,
             config,
             base_path: manager.base_path.clone(),
+            #[cfg(feature = "database-external-sqlite")]
+            external_sqlite: None,
             pools: Mutex::new(Arc::new(pools)),
             diagnostics: Arc::default(),
             global_diagnostics: Arc::clone(&manager.diagnostics),
@@ -305,6 +311,22 @@ impl DatabaseManager {
             };
             registry.connections.insert(name, item)
         };
+        drop(old);
+    }
+
+    /// Register a named SQLite connection provided by the application host.
+    #[cfg(feature = "database-external-sqlite")]
+    pub fn add_sqlite_binding(&self, name: impl Into<String>, config: ConnectionConfig, binding: impl SqliteBinding) {
+        let name = name.into();
+        let mode = self.mode(&name);
+        let mut registry = self.registry.lock().unwrap_or_else(PoisonError::into_inner);
+        let id = registry.connections.get(&name).map(Registered::id);
+        let mut entry = Entry::new(id, name.clone(), Driver::Sqlite, config, self, mode);
+        Arc::get_mut(&mut entry)
+            .expect("new connection is exclusively owned")
+            .external_sqlite = Some(driver::external_sqlite::ExternalSqlite(Arc::new(binding)));
+        let old = registry.connections.insert(name, Registered::Ready(entry));
+        drop(registry);
         drop(old);
     }
 

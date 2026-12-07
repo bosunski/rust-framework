@@ -82,13 +82,21 @@ pub(crate) fn expand(input: Input) -> syn::Result<TokenStream> {
             continue;
         };
 
-        let (step, wrapper) = match migrate(&file.name, &source.items).map_err(error)? {
-            Migrate::Function(function) => step(&file.name, function, &module, index)?,
-            Migrate::Macro => transaction_step(&module, &format_ident!("migrate"), index),
+        let (step, wrapper, target) = match migrate(&file.name, &source.items).map_err(error)? {
+            Migrate::Function(function) => {
+                let (step, wrapper) = step(&file.name, function, &module, index)?;
+                let target = migration_connection(&function.attrs)?
+                    .map_or_else(|| quote! { None }, |name| quote! { Some(#name) });
+                (step, wrapper, target)
+            }
+            Migrate::Macro => {
+                let (step, wrapper) = transaction_step(&module, &format_ident!("migrate"), index);
+                (step, wrapper, quote! { None })
+            }
         };
         let migration_name = &file.name;
         wrappers.push(wrapper);
-        migrations.push(quote! { ::laravel::db::__Migration::__new(#migration_name, #step) });
+        migrations.push(quote! { ::laravel::db::__Migration::__new(#migration_name, #step).__on_connection(#target) });
     }
 
     let container = format_ident!("__{}_migrations", name.unraw());
@@ -170,6 +178,40 @@ fn files(directory: &Path) -> Result<Vec<MigrationFile>, String> {
     Ok(files)
 }
 
+pub(crate) fn connection_target(input: syn::parse::ParseStream<'_>) -> syn::Result<LitStr> {
+    let key: Ident = input.parse()?;
+    if key != "connection" {
+        return Err(syn::Error::new(key.span(), "expected `connection = \"name\"`"));
+    }
+    input.parse::<syn::Token![=]>()?;
+    let name: LitStr = input.parse()?;
+    if name.value().trim().is_empty() {
+        return Err(syn::Error::new(name.span(), "migration connection must not be empty"));
+    }
+    Ok(name)
+}
+
+fn migration_connection(attributes: &[syn::Attribute]) -> syn::Result<Option<LitStr>> {
+    let mut connection = None;
+    for attr in attributes {
+        if attr
+            .path()
+            .segments
+            .last()
+            .is_some_and(|segment| segment.ident == "migration")
+        {
+            if connection.is_some() {
+                return Err(syn::Error::new_spanned(
+                    attr,
+                    "a migration can target only one connection",
+                ));
+            }
+            connection = Some(attr.parse_args_with(connection_target)?);
+        }
+    }
+    Ok(connection)
+}
+
 /// Where a migration's `migrate` function comes from.
 enum Migrate<'a> {
     Function(&'a ItemFn),
@@ -219,13 +261,26 @@ fn step(name: &str, function: &ItemFn, module: &Ident, index: usize) -> syn::Res
         (1, Some(FnArg::Typed(parameter))) => Some(&*parameter.ty),
         _ => None,
     };
+    if parameter.is_some_and(|ty| is_mut_reference_to(ty, "MigrationPlan")) {
+        let wrapper = format_ident!("__step_{index}");
+        return Ok((
+            quote! { ::laravel::db::__Step::Plan(#wrapper) },
+            quote! {
+                fn #wrapper(plan: &mut ::laravel::db::MigrationPlan<'_>) -> ::laravel::Result<()> {
+                    #module::#ident(plan)
+                }
+            },
+        ));
+    }
     let transaction = match parameter {
         Some(ty) if is_mut_reference_to(ty, "Transaction") => true,
         Some(ty) if is_reference_to(ty, "Connection") => false,
         _ => {
             return Err(syn::Error::new(
                 Span::call_site(),
-                format!("`{ident}` in migration `{name}` must take `&mut Transaction<'_>` or `&Connection`"),
+                format!(
+                    "`{ident}` in migration `{name}` must take `&mut Transaction<'_>`, `&Connection`, or `&mut MigrationPlan<'_>`"
+                ),
             ));
         }
     };

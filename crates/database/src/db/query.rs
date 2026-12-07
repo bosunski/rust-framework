@@ -1,11 +1,11 @@
 //! Raw SQL queries, streaming cursors, result sets, and OTel SQL span instrumentation.
 
+use crate::clock::Instant;
 use std::fmt;
 use std::marker::PhantomData;
 use std::panic::Location;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
 
 use futures_util::TryStreamExt as _;
 use futures_util::future::BoxFuture;
@@ -16,7 +16,11 @@ use crate::context::Internals as _;
 use crate::error::ErrorInternals as _;
 use crate::{Error, Result};
 
-#[cfg(any(feature = "database-mysql", feature = "database-sqlite"))]
+#[cfg(any(
+    feature = "database-mysql",
+    feature = "database-sqlite",
+    feature = "database-external-sqlite"
+))]
 use super::driver::LastInsertId;
 use super::driver::{DatabaseError, DriverConn, DriverResult};
 use super::pools::Lease;
@@ -254,7 +258,7 @@ impl QueryResult {
         match self.0.last_insert_id {
             None => Ok(None),
             Some(id) => match id {
-                #[cfg(feature = "database-sqlite")]
+                #[cfg(any(feature = "database-sqlite", feature = "database-external-sqlite"))]
                 LastInsertId::Signed(id) => Ok(Some(id)),
                 #[cfg(feature = "database-mysql")]
                 LastInsertId::Unsigned(id) => i64::try_from(id).map(Some).map_err(Into::into),

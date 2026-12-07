@@ -190,6 +190,12 @@ impl Connection {
     /// [`before_starting_transaction`](super::DatabaseManager::before_starting_transaction) guard
     /// rejects it.
     pub async fn begin(&self) -> Result<Transaction<'static>> {
+        #[cfg(feature = "database-external-sqlite")]
+        if self.is_sqlite_binding() {
+            return Err(crate::error::fail(
+                "external SQLite bindings do not support interactive transactions; use execute_sqlite_batch",
+            ));
+        }
         if let Some(joined) = self.joined(None)? {
             self.entry.before_transaction(joined.pinned.depth)?;
             let frame = Arc::clone(&joined.frame);
@@ -209,6 +215,23 @@ impl Connection {
             }
         }
         unreachable!("the second begin attempt always returns")
+    }
+
+    /// Execute prepared statements as one atomic batch on an external SQLite binding.
+    #[cfg(feature = "database-external-sqlite")]
+    pub async fn execute_sqlite_batch(&self, statements: Vec<super::SqliteStatement>) -> Result<()> {
+        let binding = self
+            .entry
+            .external_sqlite
+            .as_ref()
+            .ok_or_else(|| crate::error::fail("atomic SQLite batches require an external SQLite binding"))?;
+        binding.0.batch(statements).await?;
+        Ok(())
+    }
+
+    #[cfg(feature = "database-external-sqlite")]
+    pub(crate) fn is_sqlite_binding(&self) -> bool {
+        self.entry.external_sqlite.is_some()
     }
 
     /// Run `callback` in a transaction on this connection's writer, returning the callback's value.

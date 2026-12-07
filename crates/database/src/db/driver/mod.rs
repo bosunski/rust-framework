@@ -1,6 +1,17 @@
 //! Thin internal database driver layer over `tokio-postgres`, `mysql_async`, and `rusqlite`.
 
 pub(crate) mod error;
+#[cfg(feature = "database-external-sqlite")]
+pub(crate) mod external_sqlite;
+#[cfg(any(feature = "database-sqlite", feature = "database-external-sqlite"))]
+pub(crate) mod sqlite_values;
+#[cfg(feature = "database-external-sqlite")]
+use external_sqlite::{ExternalSqlite, SqliteStatement};
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) type ConnectDeadline = tokio::time::Instant;
+#[cfg(target_arch = "wasm32")]
+pub(crate) type ConnectDeadline = crate::clock::Instant;
 #[cfg(feature = "database-mysql")]
 pub(crate) mod mysql;
 pub(crate) mod options;
@@ -49,7 +60,7 @@ pub(crate) type DriverResultSet = (Vec<DriverRow>, DriverResult);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum LastInsertId {
-    #[cfg(feature = "database-sqlite")]
+    #[cfg(any(feature = "database-sqlite", feature = "database-external-sqlite"))]
     Signed(i64),
     #[cfg(feature = "database-mysql")]
     Unsigned(u64),
@@ -276,12 +287,14 @@ pub(crate) enum DriverRow {
     Postgres(postgres::PgRow),
     #[cfg(feature = "database-mysql")]
     MySql(mysql::MySqlRow),
-    #[cfg(feature = "database-sqlite")]
-    Sqlite(sqlite::SqliteRow),
+    #[cfg(any(feature = "database-sqlite", feature = "database-external-sqlite"))]
+    Sqlite(sqlite_values::SqliteRow),
 }
 
 /// A live physical connection to one enabled backend.
 pub(crate) enum DriverConn {
+    #[cfg(feature = "database-external-sqlite")]
+    ExternalSqlite(ExternalSqlite),
     #[cfg(feature = "database-postgres")]
     Postgres(postgres::PgConn),
     #[cfg(feature = "database-mysql")]
@@ -297,10 +310,12 @@ impl DriverConn {
     // and `Query::cursor` already provide a single outer box.
     pub(crate) fn connect<'a>(
         options: &'a DriverOptions,
-        deadline: tokio::time::Instant,
+        deadline: ConnectDeadline,
     ) -> BoxFuture<'a, Result<Self, DatabaseError>> {
         Box::pin(async move {
             match options {
+                #[cfg(feature = "database-external-sqlite")]
+                DriverOptions::ExternalSqlite(binding) => Ok(Self::ExternalSqlite(binding.clone())),
                 #[cfg(feature = "database-postgres")]
                 DriverOptions::Postgres(options) => {
                     postgres::PgConn::connect(options, deadline).await.map(Self::Postgres)
@@ -319,6 +334,8 @@ impl DriverConn {
 
     pub(crate) fn is_closed(&self) -> bool {
         match self {
+            #[cfg(feature = "database-external-sqlite")]
+            Self::ExternalSqlite(_) => false,
             #[cfg(feature = "database-postgres")]
             Self::Postgres(conn) => conn.is_closed(),
             #[cfg(feature = "database-mysql")]
@@ -331,6 +348,8 @@ impl DriverConn {
     pub(crate) fn ping(&mut self) -> BoxFuture<'_, Result<(), DatabaseError>> {
         Box::pin(async move {
             match self {
+                #[cfg(feature = "database-external-sqlite")]
+                Self::ExternalSqlite(_) => Ok(()),
                 #[cfg(feature = "database-postgres")]
                 Self::Postgres(conn) => conn.ping().await,
                 #[cfg(feature = "database-mysql")]
@@ -344,6 +363,8 @@ impl DriverConn {
     pub(crate) fn close(self) -> BoxFuture<'static, ()> {
         Box::pin(async move {
             match self {
+                #[cfg(feature = "database-external-sqlite")]
+                Self::ExternalSqlite(_) => (),
                 #[cfg(feature = "database-postgres")]
                 Self::Postgres(conn) => conn.close().await,
                 #[cfg(feature = "database-mysql")]
@@ -357,6 +378,8 @@ impl DriverConn {
     pub(crate) fn execute_simple<'a>(&'a mut self, sql: &'a str) -> BoxFuture<'a, Result<DriverResult, DatabaseError>> {
         Box::pin(async move {
             match self {
+                #[cfg(feature = "database-external-sqlite")]
+                Self::ExternalSqlite(binding) => binding.run(sql, &[], 0, false).await.map(|(_, result)| result),
                 #[cfg(feature = "database-postgres")]
                 Self::Postgres(conn) => conn.execute_simple(sql).await,
                 #[cfg(feature = "database-mysql")]
@@ -377,6 +400,11 @@ impl DriverConn {
     ) -> Result<Vec<DriverRow>, DatabaseError> {
         let _ = in_transaction;
         match self {
+            #[cfg(feature = "database-external-sqlite")]
+            Self::ExternalSqlite(binding) => binding
+                .run(sql, params, time_precision, true)
+                .await
+                .map(|(rows, _)| rows),
             #[cfg(feature = "database-postgres")]
             Self::Postgres(conn) => conn
                 .query_all(sql, params, time_precision, persistent, in_transaction)
@@ -405,6 +433,11 @@ impl DriverConn {
     ) -> Result<Option<DriverRow>, DatabaseError> {
         let _ = in_transaction;
         match self {
+            #[cfg(feature = "database-external-sqlite")]
+            Self::ExternalSqlite(binding) => binding
+                .run(sql, params, time_precision, true)
+                .await
+                .map(|(rows, _)| rows.into_iter().next()),
             #[cfg(feature = "database-postgres")]
             Self::Postgres(conn) => conn
                 .query_one(sql, params, time_precision, persistent, in_transaction)
@@ -433,6 +466,11 @@ impl DriverConn {
     ) -> Result<DriverResult, DatabaseError> {
         let _ = in_transaction;
         match self {
+            #[cfg(feature = "database-external-sqlite")]
+            Self::ExternalSqlite(binding) => binding
+                .run(sql, params, time_precision, false)
+                .await
+                .map(|(_, result)| result),
             #[cfg(feature = "database-postgres")]
             Self::Postgres(conn) => {
                 conn.execute(sql, params, time_precision, persistent, in_transaction)
@@ -455,6 +493,11 @@ impl DriverConn {
     ) -> Result<(Vec<DriverRow>, bool), DatabaseError> {
         let _ = in_transaction;
         match self {
+            #[cfg(feature = "database-external-sqlite")]
+            Self::ExternalSqlite(binding) => binding
+                .run(sql, params, time_precision, true)
+                .await
+                .map(|(rows, result)| (rows.into_iter().take(limit).collect(), result.rows_affected > 0)),
             #[cfg(feature = "database-postgres")]
             Self::Postgres(conn) => conn
                 .returning(sql, params, time_precision, limit, in_transaction)
@@ -482,6 +525,11 @@ impl DriverConn {
     ) -> Result<Vec<DriverResultSet>, DatabaseError> {
         let _ = in_transaction;
         match self {
+            #[cfg(feature = "database-external-sqlite")]
+            Self::ExternalSqlite(binding) => binding
+                .run(sql, params, time_precision, true)
+                .await
+                .map(|set| vec![set]),
             #[cfg(feature = "database-postgres")]
             Self::Postgres(conn) => conn
                 .query_result_sets(sql, params, time_precision, in_transaction)
@@ -508,6 +556,8 @@ impl DriverConn {
 
     pub(crate) async fn column_names(&mut self, sql: &str) -> Result<Vec<String>, DatabaseError> {
         match self {
+            #[cfg(feature = "database-external-sqlite")]
+            Self::ExternalSqlite(binding) => binding.0.columns(sql).await,
             #[cfg(feature = "database-postgres")]
             Self::Postgres(conn) => conn.column_names(sql).await,
             #[cfg(feature = "database-mysql")]
@@ -526,6 +576,11 @@ impl DriverConn {
     ) -> Result<BoxStream<'a, Result<DriverRow, DatabaseError>>, DatabaseError> {
         let _ = in_transaction;
         match self {
+            #[cfg(feature = "database-external-sqlite")]
+            Self::ExternalSqlite(binding) => binding
+                .run(sql, params, time_precision, true)
+                .await
+                .map(|(rows, _)| Box::pin(futures_util::stream::iter(rows.into_iter().map(Ok))) as BoxStream<'a, _>),
             #[cfg(feature = "database-postgres")]
             Self::Postgres(conn) => conn.query_stream(sql, params, time_precision, in_transaction).await,
             #[cfg(feature = "database-mysql")]
@@ -533,5 +588,28 @@ impl DriverConn {
             #[cfg(feature = "database-sqlite")]
             Self::Sqlite(conn) => conn.query_stream(sql, params, time_precision).await,
         }
+    }
+}
+
+#[cfg(feature = "database-external-sqlite")]
+impl ExternalSqlite {
+    async fn run(
+        &self,
+        sql: &str,
+        params: &[Value<'static>],
+        time_precision: u8,
+        rows: bool,
+    ) -> Result<DriverResultSet, DatabaseError> {
+        let bindings = sqlite_values::encode_params(params, time_precision)?;
+        let statement = SqliteStatement {
+            sql: sql.to_owned(),
+            bindings,
+        };
+        let response = if rows {
+            self.0.query(statement).await?
+        } else {
+            self.0.execute(statement).await?
+        };
+        response.into_results()
     }
 }

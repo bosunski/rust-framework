@@ -21,6 +21,8 @@ use crate::db::Driver;
 /// Resolved, ready-to-connect options for one enabled driver.
 #[derive(Clone, Debug)]
 pub(crate) enum DriverOptions {
+    #[cfg(feature = "database-external-sqlite")]
+    ExternalSqlite(super::external_sqlite::ExternalSqlite),
     #[cfg(feature = "database-postgres")]
     Postgres(PostgresOptions),
     #[cfg(feature = "database-mysql")]
@@ -116,6 +118,8 @@ impl DriverOptions {
 
     pub(crate) const fn driver(&self) -> Driver {
         match self {
+            #[cfg(feature = "database-external-sqlite")]
+            Self::ExternalSqlite(_) => Driver::Sqlite,
             #[cfg(feature = "database-postgres")]
             Self::Postgres(_) => Driver::Postgres,
             #[cfg(feature = "database-mysql")]
@@ -140,6 +144,8 @@ impl DriverOptions {
     /// The `host:port` or Unix socket path for error diagnostics (never includes credentials).
     pub(crate) fn endpoint_display(&self) -> Option<String> {
         match self {
+            #[cfg(feature = "database-external-sqlite")]
+            Self::ExternalSqlite(_) => None,
             #[cfg(feature = "database-postgres")]
             Self::Postgres(options) => Some(match &options.socket {
                 Some(socket) => socket.display().to_string(),

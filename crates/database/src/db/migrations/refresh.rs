@@ -337,6 +337,12 @@ impl Slot {
 
 /// The database a connection's slots are numbered copies of.
 enum Database {
+    #[cfg(not(any(
+        feature = "database-postgres",
+        feature = "database-mysql",
+        feature = "database-sqlite"
+    )))]
+    Unavailable(std::convert::Infallible),
     #[cfg(feature = "database-postgres")]
     Postgres(PostgresOptions, String),
     #[cfg(feature = "database-mysql")]
@@ -358,6 +364,10 @@ impl Database {
             ))
         };
         match DriverOptions::resolve(source, &entry.base_path, None)? {
+            #[cfg(feature = "database-external-sqlite")]
+            DriverOptions::ExternalSqlite(_) => {
+                Err(crate::error::fail("the external SQLite binding cannot be refreshed"))
+            }
             #[cfg(feature = "database-postgres")]
             DriverOptions::Postgres(options) => {
                 let name = options.database.clone().ok_or_else(unnamed)?;
@@ -378,7 +388,13 @@ impl Database {
 
     /// The name of the slots' lock files, unique to the driver and the database's name or path.
     fn key(&self) -> String {
-        let identity = match self {
+        let identity: String = match self {
+            #[cfg(not(any(
+                feature = "database-postgres",
+                feature = "database-mysql",
+                feature = "database-sqlite"
+            )))]
+            Self::Unavailable(never) => match *never {},
             #[cfg(feature = "database-postgres")]
             Self::Postgres(_, name) => format!("postgres:{name}"),
             #[cfg(feature = "database-mysql")]
@@ -399,6 +415,12 @@ impl Database {
             None => unit.to_owned(),
         };
         let name: Option<usize> = match self {
+            #[cfg(not(any(
+                feature = "database-postgres",
+                feature = "database-mysql",
+                feature = "database-sqlite"
+            )))]
+            Self::Unavailable(never) => match *never {},
             #[cfg(feature = "database-postgres")]
             Self::Postgres(_, name) => Some(name.len()),
             #[cfg(feature = "database-mysql")]
@@ -424,6 +446,12 @@ impl Database {
     /// `database_1.sqlite` for `database.sqlite`.
     fn slot(&self, suffix: &str) -> Source {
         match self {
+            #[cfg(not(any(
+                feature = "database-postgres",
+                feature = "database-mysql",
+                feature = "database-sqlite"
+            )))]
+            Self::Unavailable(never) => match *never {},
             #[cfg(feature = "database-postgres")]
             Self::Postgres(options, name) => Source::Postgres(options.clone().database(format!("{name}_{suffix}"))),
             #[cfg(feature = "database-mysql")]

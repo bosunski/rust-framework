@@ -134,7 +134,7 @@ impl SchemaFile {
 /// written.
 pub async fn dump(connection: &Connection, path: &Path, migration_data: bool) -> Result<()> {
     let migration_data = migration_data && connection.schema().has_table("migrations").await?;
-    let dumped = match connection.driver() {
+    let dumped: Vec<u8> = match connection.driver() {
         #[cfg(feature = "database-postgres")]
         Driver::Postgres => {
             let client = Client::postgres(connection)?;
@@ -428,7 +428,11 @@ impl Client {
     fn sqlite(connection: &Connection) -> Result<Self> {
         let options = match DriverOptions::resolve(&connection.writer_source(), &connection.base_path(), None)? {
             DriverOptions::Sqlite(options) => options,
-            #[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
+            #[cfg(any(
+                feature = "database-postgres",
+                feature = "database-mysql",
+                feature = "database-external-sqlite"
+            ))]
             _ => return Err(crate::error::fail("database connection doesn't use SQLite")),
         };
         let mut client = Self::new(vec![options.filename.as_os_str().into()], Vec::new());
@@ -497,16 +501,25 @@ impl Client {
         arguments: &[&str],
         stdin: Option<&[u8]>,
     ) -> Result<Vec<u8>, Failure> {
-        let mut command = tokio::process::Command::new(program);
-        command
-            .args(&self.connect)
-            .args(arguments)
-            .envs(self.env.iter().map(|(key, value)| (key, value)))
-            .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        let mut child = command.spawn().map_err(|error| {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (program, arguments, stdin);
+            Err(Failure::Error(crate::error::fail(
+                "schema dump processes require a native runtime",
+            )))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut command = tokio::process::Command::new(program);
+            command
+                .args(&self.connect)
+                .args(arguments)
+                .envs(self.env.iter().map(|(key, value)| (key, value)))
+                .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            let mut child = command.spawn().map_err(|error| {
             Failure::Error(match error.kind() {
                 std::io::ErrorKind::NotFound => {
                     let (client, package) = package(program);
@@ -518,25 +531,26 @@ impl Client {
             })
         })?;
 
-        let input = child.stdin.take();
-        let write = async {
-            if let (Some(mut input), Some(stdin)) = (input, stdin) {
-                // A client that exits early closes its end, and its exit status reports why...
-                let _ = input.write_all(stdin).await;
-            }
-        };
-        let ((), output) = tokio::join!(write, child.wait_with_output());
-        let output =
-            output.map_err(|error| Failure::Error(crate::error::fail(format!("`{program}` failed: {error}"))))?;
-        if output.status.success() {
-            Ok(output.stdout)
-        } else {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-            Err(Failure::Rejected(if stderr.is_empty() {
-                output.status.to_string()
+            let input = child.stdin.take();
+            let write = async {
+                if let (Some(mut input), Some(stdin)) = (input, stdin) {
+                    // A client that exits early closes its end, and its exit status reports why...
+                    let _ = input.write_all(stdin).await;
+                }
+            };
+            let ((), output) = tokio::join!(write, child.wait_with_output());
+            let output =
+                output.map_err(|error| Failure::Error(crate::error::fail(format!("`{program}` failed: {error}"))))?;
+            if output.status.success() {
+                Ok(output.stdout)
             } else {
-                stderr
-            }))
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+                Err(Failure::Rejected(if stderr.is_empty() {
+                    output.status.to_string()
+                } else {
+                    stderr
+                }))
+            }
         }
     }
 }

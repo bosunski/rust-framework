@@ -4,7 +4,9 @@ use std::borrow::Cow;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use crate::clock::Instant;
 
 use futures_util::future::join_all;
 use tokio::sync::{Notify, OnceCell, OwnedSemaphorePermit, Semaphore};
@@ -15,7 +17,7 @@ use crate::error::ErrorInternals as _;
 use crate::{Error, Result};
 
 use super::Entry;
-use super::driver::{DatabaseError, DriverConn, DriverOptions};
+use super::driver::{ConnectDeadline, DatabaseError, DriverConn, DriverOptions};
 use super::routing::RoutingState;
 
 /// How long a pooled connection may sit idle before it's pinged on checkout.
@@ -220,14 +222,18 @@ impl Pool {
         expired
     }
 
-    async fn acquire(self: &Arc<Self>, deadline: tokio::time::Instant) -> std::result::Result<Lease, DatabaseError> {
+    async fn acquire(self: &Arc<Self>, deadline: ConnectDeadline) -> std::result::Result<Lease, DatabaseError> {
         if self.is_closed() {
             return Err(DatabaseError::PoolClosed);
         }
 
-        let permit = tokio::time::timeout_at(deadline, Arc::clone(&self.permits).acquire_owned())
-            .await
-            .map_err(|_| DatabaseError::PoolTimedOut)?
+        let permit = Arc::clone(&self.permits).acquire_owned();
+        #[cfg(not(target_arch = "wasm32"))]
+        let permit = tokio::time::timeout_at(deadline, permit).await.ok();
+        #[cfg(target_arch = "wasm32")]
+        let permit = crate::task::timeout_duration(deadline.saturating_duration_since(Instant::now()), permit).await;
+        let permit = permit
+            .ok_or(DatabaseError::PoolTimedOut)?
             .map_err(|_| DatabaseError::PoolClosed)?;
 
         loop {
@@ -685,7 +691,7 @@ impl Group {
         for offset in 0..pools.len() {
             let index = (start + offset) % pools.len();
             let timeout = pools[index].acquire_timeout;
-            let deadline = tokio::time::Instant::now() + timeout;
+            let deadline = ConnectDeadline::now() + timeout;
             match pools[index].acquire(deadline).await {
                 Ok(lease) => {
                     if let Some(state) = state {
@@ -763,7 +769,14 @@ fn lazy_pools(entry: &Entry, endpoint: Option<&Endpoint>, mode: &Mode) -> Result
     targets
         .into_iter()
         .map(|(source, host)| {
-            let options = DriverOptions::resolve(&source, &entry.base_path, host)?;
+            #[cfg(feature = "database-external-sqlite")]
+            let binding = entry.external_sqlite.clone().map(DriverOptions::ExternalSqlite);
+            #[cfg(not(feature = "database-external-sqlite"))]
+            let binding: Option<DriverOptions> = None;
+            let options = match binding {
+                Some(options) => options,
+                None => DriverOptions::resolve(&source, &entry.base_path, host)?,
+            };
             if !DriverOptions::same_backend(options.driver(), expected) {
                 return Err(crate::error::fail(format!(
                     "database endpoint for `{}` doesn't use {}",

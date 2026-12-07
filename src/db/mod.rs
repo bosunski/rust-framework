@@ -48,13 +48,15 @@ pub use laravel_database::db::{
     AfterCommitError, AssertSqlSafe, Binding, Builder, ColumnIndex, Condition, Connection, DatabaseError,
     DatabaseManager, Decode, Direction, Driver, Embed, EncodedJson, ErrorKind, Expr, FromRow, InOrderOfColumn,
     IntoColumn, IntoCondition, IntoExpr, IntoList, IntoRows, IntoSelections, IntoUpdates, Json, JsonElement, Literal,
-    Migrations, MultipleRecordsFound, Nullable, Order, OrderColumn, Query, QueryError, QueryInfo, QueryResult, Raw,
-    RecordNotFound, ResultSet, Row, SchemaDumps, Search, Selection, ServerError, Source, Sql, SqlSafeStr, SqlStr,
-    Transaction, Value, Values, Vector, after_commit, all, any, begin, col, connection, default_connection, excluded,
-    exists, expr, is_check_violation, is_foreign_key_violation, is_lost_connection, is_unique_violation, listen,
-    manager, query, random, raw, schema, search, seeder, sub, table, transaction, transaction_with_attempts, union,
-    union_all, using_connection, vector,
+    MigrationPlan, Migrations, Migrator, MultipleRecordsFound, Nullable, Order, OrderColumn, Query, QueryError,
+    QueryInfo, QueryResult, Raw, RecordNotFound, ResultSet, Row, SchemaDumps, Search, Selection, ServerError, Source,
+    Sql, SqlSafeStr, SqlStr, Transaction, Value, Values, Vector, after_commit, all, any, begin, col, connection,
+    default_connection, excluded, exists, expr, is_check_violation, is_foreign_key_violation, is_lost_connection,
+    is_unique_violation, listen, manager, query, random, raw, schema, search, seeder, sub, table, transaction,
+    transaction_with_attempts, union, union_all, using_connection, vector,
 };
+#[cfg(feature = "database-external-sqlite")]
+pub use laravel_database::db::{SqliteBinding, SqliteCell, SqliteResponse, SqliteStatement};
 /// A struct whose fields are columns of a model's table, re-exported here beside its derive.
 #[doc(inline)]
 pub use laravel_database::model::Embed;
@@ -109,6 +111,9 @@ pub use laravel_database::model::Embed;
 /// [migrations guide](https://github.com/laravel/rust-framework/blob/0.x/docs/migrations.md#rebuilding-after-adding-a-migration)
 /// shows.
 pub use laravel_rust_database_macros::migrations;
+
+/// Assign a migration to one named database connection.
+pub use laravel_rust_database_macros::migration;
 
 /// Compile a directory's schema dumps into the binary, returning [`SchemaDumps`].
 ///

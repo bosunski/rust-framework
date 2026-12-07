@@ -75,12 +75,15 @@ extern crate self as laravel;
 #[cfg(all(
     feature = "database",
     not(any(
+        feature = "database-external-sqlite",
         feature = "database-sqlite",
         feature = "database-postgres",
         feature = "database-mysql"
     ))
 ))]
-compile_error!("enable a database driver feature: `database-sqlite`, `database-postgres` or `database-mysql`");
+compile_error!(
+    "enable a database driver feature: `database-sqlite`, `database-postgres`, `database-mysql`, or `database-external-sqlite`"
+);
 
 pub mod auth;
 pub mod broadcast;

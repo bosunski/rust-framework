@@ -89,6 +89,28 @@ impl Migrations {
         self
     }
 
+    /// Select the migrations for one connection. Untargeted migrations belong to the default
+    /// connection. A named target matches the connection exactly.
+    #[must_use]
+    pub fn for_connection(&self, name: &str, is_default: bool) -> Self {
+        Self {
+            migrations: self
+                .migrations
+                .iter()
+                .copied()
+                .filter(|migration| migration.connection.map_or(is_default, |target| target == name))
+                .collect(),
+            builds: self.builds.clone(),
+            unit_tests: self.unit_tests,
+        }
+    }
+
+    /// Whether this catalog explicitly targets any named connections.
+    #[must_use]
+    pub fn has_connection_targets(&self) -> bool {
+        self.migrations.iter().any(|migration| migration.connection.is_some())
+    }
+
     #[doc(hidden)]
     #[must_use]
     pub fn __new(build: u64, unit_tests: bool, migrations: Vec<Migration>) -> Self {
@@ -140,13 +162,25 @@ impl MigrationsInternals for Migrations {
 pub struct Migration {
     name: &'static str,
     step: Step,
+    connection: Option<&'static str>,
 }
 
 impl Migration {
     #[doc(hidden)]
     #[must_use]
     pub const fn __new(name: &'static str, step: Step) -> Self {
-        Self { name, step }
+        Self {
+            name,
+            step,
+            connection: None,
+        }
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn __on_connection(mut self, connection: Option<&'static str>) -> Self {
+        self.connection = connection;
+        self
     }
 }
 
@@ -163,6 +197,37 @@ pub enum Step {
     /// A `migrate` function that takes `&Connection` runs without a transaction. The migrator
     /// writes the `migrations` row after the function succeeds.
     Connection(for<'a> fn(&'a Connection) -> StepFuture<'a>),
+    Plan(fn(&mut MigrationPlan<'_>) -> Result<()>),
+}
+
+/// A schema migration whose statements can be prepared before executing them.
+pub struct MigrationPlan<'a> {
+    connection: &'a Connection,
+    statements: Vec<String>,
+}
+
+impl MigrationPlan<'_> {
+    /// Add a table and its indexes using Laravel's schema builder.
+    pub fn create(
+        &mut self,
+        table: impl Into<String>,
+        define: impl FnOnce(&mut super::schema::Blueprint),
+    ) -> Result<()> {
+        self.statements
+            .extend(self.connection.schema().create(table, define).to_sql()?);
+        Ok(())
+    }
+
+    /// Add a schema change that can be compiled without querying the database.
+    pub fn alter(
+        &mut self,
+        table: impl Into<String>,
+        define: impl FnOnce(&mut super::schema::Blueprint),
+    ) -> Result<()> {
+        self.statements
+            .extend(self.connection.schema().alter(table, define).to_sql()?);
+        Ok(())
+    }
 }
 
 /// A row of the `migrations` table.
@@ -186,6 +251,13 @@ impl<'m> std::fmt::Debug for Migrator<'m> {
 
 impl<'m> Migrator<'m> {
     async fn create_table(&self) -> Result<()> {
+        #[cfg(feature = "database-external-sqlite")]
+        if self.connection.is_sqlite_binding() {
+            return self.connection.execute_sqlite_batch([
+                "CREATE TABLE IF NOT EXISTS migrations (id INTEGER PRIMARY KEY AUTOINCREMENT, migration VARCHAR NOT NULL, batch INTEGER NOT NULL)",
+                "CREATE UNIQUE INDEX IF NOT EXISTS migrations_migration_unique ON migrations (migration)",
+            ].into_iter().map(|sql| super::SqliteStatement { sql: sql.into(), bindings: Vec::new() }).collect()).await;
+        }
         if self.table_exists().await? {
             return Ok(());
         }
@@ -240,11 +312,12 @@ impl<'m> Migrator<'m> {
         let ran = self.ran().await?;
         let pending = self.pending(&ran);
         let batch = ran.iter().map(|ran| ran.batch).max().unwrap_or(0) + 1;
+        let mut applied = 0;
         for migration in &pending {
             starting(migration.name);
-            self.run(migration, batch).await?;
+            applied += usize::from(self.run(migration, batch).await?);
         }
-        Ok(pending.len())
+        Ok(applied)
     }
 
     /// Return the recorded migrations, oldest first. If there is no `migrations` table, no
@@ -281,27 +354,84 @@ impl<'m> Migrator<'m> {
     }
 
     /// Run a migration, then record it in `batch`. In a transaction step, both commit together.
-    async fn run(&self, migration: &Migration, batch: i64) -> Result<()> {
+    async fn run(&self, migration: &Migration, batch: i64) -> Result<bool> {
         let name = migration.name;
         let run = async {
+            #[cfg(feature = "database-external-sqlite")]
+            if self.connection.is_sqlite_binding() && !matches!(migration.step, Step::Plan(_)) {
+                return Err(crate::error::fail(
+                    "migrations on an external SQLite binding must use MigrationPlan",
+                ));
+            }
+
             match migration.step {
                 Step::Transaction(step) => {
                     super::schema::transaction(&self.connection, async |tx| {
                         step(tx).await?;
                         record(tx, name, batch).await
                     })
-                    .await
+                    .await?;
                 }
                 Step::Connection(step) => {
                     step(&self.connection).await?;
                     self.connection
                         .transaction(async |tx| record(tx, name, batch).await)
-                        .await
+                        .await?;
+                }
+                Step::Plan(build) => {
+                    let mut plan = MigrationPlan {
+                        connection: &self.connection,
+                        statements: Vec::new(),
+                    };
+                    build(&mut plan)?;
+                    #[cfg(feature = "database-external-sqlite")]
+                    if self.connection.is_sqlite_binding() {
+                        return self.run_binding_plan(plan.statements, name, batch).await;
+                    }
+                    super::schema::transaction(&self.connection, async |tx| {
+                        for sql in plan.statements {
+                            tx.query(super::AssertSqlSafe(sql)).statement().await?;
+                        }
+                        record(tx, name, batch).await
+                    })
+                    .await?;
                 }
             }
+            Ok(true)
         };
         run.await
             .map_err(|error| error.for_boot(format!("migration `{name}` failed")))
+    }
+
+    #[cfg(feature = "database-external-sqlite")]
+    async fn run_binding_plan(&self, sql: Vec<String>, name: &str, batch: i64) -> Result<bool> {
+        use super::{SqliteCell, SqliteStatement};
+
+        // The unique ledger row prevents concurrent migrators from running a plan twice.
+        let record = SqliteStatement {
+            sql: "INSERT INTO migrations (migration, batch) VALUES (?, ?)".into(),
+            bindings: vec![SqliteCell::Text(name.into()), SqliteCell::Integer(batch)],
+        };
+        let statements = std::iter::once(record)
+            .chain(sql.into_iter().map(|sql| SqliteStatement {
+                sql,
+                bindings: Vec::new(),
+            }))
+            .collect();
+        match self.connection.execute_sqlite_batch(statements).await {
+            Ok(()) => Ok(true),
+            Err(error) => {
+                if self
+                    .ran()
+                    .await
+                    .is_ok_and(|ran| ran.iter().any(|entry| entry.name == name))
+                {
+                    Ok(false)
+                } else {
+                    Err(error)
+                }
+            }
+        }
     }
 }
 
