@@ -11,11 +11,11 @@ use jiff::{Timestamp, ZonedDateTime, ZonedDateTimeArithmetic};
 use sha2::{Digest, Sha256};
 #[cfg(not(target_arch = "wasm32"))]
 use tokio::process::Command;
-use tokio::time::Instant;
 
 use super::expression::Expression;
 use super::{Action, Call, Filter, FilterResult, Hook, TaskInfo, TaskOutput, TaskResult, callback};
 use crate::Result;
+use crate::clock::Instant;
 use crate::config::Config;
 use crate::console::{Commands, CommandsInternals as _, Console, ConsoleInternals as _, Invoke};
 use crate::container::{Callback, CallbackResult, Requirement};
