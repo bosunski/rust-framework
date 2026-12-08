@@ -2,7 +2,7 @@
 mod batches;
 mod control;
 #[cfg(feature = "database")]
-pub(super) mod failed;
+mod failed;
 
 use super::QueueManagerInternals as _;
 use crate::console::ConsoleInternals as _;
