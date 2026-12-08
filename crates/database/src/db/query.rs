@@ -145,7 +145,10 @@ impl QueryOp {
 
 impl Session {
     const fn in_transaction(&self) -> bool {
-        matches!(self, Self::Transaction(_))
+        match self {
+            Self::Pooled(connection) => connection.base_tx_depth() > 0,
+            Self::Transaction(_) => true,
+        }
     }
 
     async fn run(
@@ -156,9 +159,10 @@ impl Session {
         precision: u8,
         op: &QueryOp,
     ) -> Result<QueryOutput> {
+        let in_tx = self.in_transaction();
         match self {
             Self::Pooled(connection) => {
-                let result = op.execute(connection, sql, params, precision, false).await;
+                let result = op.execute(connection, sql, params, precision, in_tx).await;
                 if result.as_ref().err().is_none_or(DatabaseError::finished) {
                     connection.mark_clean();
                 }
@@ -166,7 +170,7 @@ impl Session {
             }
             Self::Transaction(locked) => {
                 let (connection, state) = locked.statement(info.location);
-                let result = op.execute(connection, sql, params, precision, true).await;
+                let result = op.execute(connection, sql, params, precision, in_tx).await;
                 state.answered();
                 locked.finish(result, info)
             }
