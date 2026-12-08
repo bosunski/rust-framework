@@ -2,14 +2,17 @@
 
 mod callback;
 #[doc(hidden)]
+#[cfg(not(target_arch = "wasm32"))]
 pub mod commands;
 pub mod events;
 mod expression;
 mod frequencies;
+mod runner;
 mod task;
 
 pub use crate::time::Weekday;
 pub use callback::FilterResult;
+pub use runner::run_due_at;
 pub use task::Task;
 
 use std::collections::HashSet;
@@ -381,6 +384,7 @@ impl TaskOutput {
     /// # Errors
     ///
     /// Returns an error if the output file can't be read.
+    #[cfg(not(target_arch = "wasm32"))]
     pub async fn text(&self) -> Result<String> {
         let bytes = tokio::fs::read(&self.path).await?;
 
@@ -392,6 +396,7 @@ impl TaskOutput {
     /// # Errors
     ///
     /// Returns an error if the output file can't be read.
+    #[cfg(not(target_arch = "wasm32"))]
     pub async fn bytes(&self) -> Result<Vec<u8>> {
         Ok(tokio::fs::read(&self.path).await?)
     }
@@ -405,6 +410,7 @@ impl TaskOutput {
     ///
     /// Returns an error if the output file can't be opened. The stream yields an `io::Error` if a
     /// read fails partway through the file.
+    #[cfg(not(target_arch = "wasm32"))]
     pub async fn stream(&self) -> Result<Pin<Box<dyn Stream<Item = io::Result<Bytes>> + Send>>> {
         let file = tokio::fs::File::open(&self.path).await?;
 
