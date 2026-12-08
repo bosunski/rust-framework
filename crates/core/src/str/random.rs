@@ -140,7 +140,7 @@ pub fn ulid() -> Ulid {
 }
 
 fn milliseconds() -> u64 {
-    let since_epoch = crate::clock::platform::system_time()
+    let since_epoch = crate::platform_clock::system_time()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
 

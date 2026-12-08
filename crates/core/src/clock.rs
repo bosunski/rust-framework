@@ -6,11 +6,9 @@ use jiff::{Timestamp, ZonedDateTime, ZonedDateTimeArithmetic};
 
 use crate::context::{Context, Internals};
 
-pub(crate) mod platform;
-
 #[doc(hidden)]
-pub use platform::Instant;
-use platform::system_time;
+pub use crate::platform_clock::Instant;
+use crate::platform_clock::system_time;
 
 /// The current time in UTC.
 ///
