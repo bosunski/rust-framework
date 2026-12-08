@@ -1,8 +1,10 @@
 use std::collections::VecDeque;
+#[cfg(not(target_arch = "wasm32"))]
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+#[cfg(not(target_arch = "wasm32"))]
 use axum::extract::ConnectInfo;
 use http::{HeaderMap, Method, StatusCode, header};
 use serde_json::{Map, Value, json};
@@ -234,6 +236,7 @@ fn build_entry(
     bytes::Bytes::from(entry.to_string())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn local(request: &Request) -> bool {
     let host = request.host();
     request
@@ -245,6 +248,11 @@ fn local(request: &Request) -> bool {
                 .trim_matches(['[', ']'])
                 .parse::<IpAddr>()
                 .is_ok_and(|ip| ip.is_loopback()))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn local(_request: &Request) -> bool {
+    false
 }
 
 fn request_type(headers: &HeaderMap, page: bool) -> &'static str {
