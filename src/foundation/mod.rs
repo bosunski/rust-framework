@@ -1016,7 +1016,10 @@ impl ApplicationBuilder {
         } = self;
         providers.extend(application_providers.clone());
 
+        #[cfg(not(target_arch = "wasm32"))]
         let mut env = env.unwrap_or_else(Env::from_process);
+        #[cfg(target_arch = "wasm32")]
+        let mut env = env.unwrap_or_default();
         env.set(env_vars);
         let (config, dotenv) = read_config(env, config_files, &providers)?;
         let registered = register(registrations, &providers, &config)?;

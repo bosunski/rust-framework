@@ -5,9 +5,9 @@ use futures_util::future::BoxFuture;
 #[cfg(not(target_arch = "wasm32"))]
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
+use super::{NotFound, error};
 #[cfg(not(target_arch = "wasm32"))]
 use super::{bucket::Bucket as _, local::Local};
-use super::{NotFound, error};
 use crate::Result;
 use crate::config::filesystems::Promotion;
 use crate::stream::{Stream, StreamExt, TryStreamExt};
@@ -366,8 +366,7 @@ impl Disk {
             #[cfg(not(target_arch = "wasm32"))]
             {
                 let source = tokio::fs::File::open(file.path()).await?;
-                self.write_boxed(&path, super::local::stream_file(source))
-                    .await?;
+                self.write_boxed(&path, super::local::stream_file(source)).await?;
             }
             #[cfg(target_arch = "wasm32")]
             {

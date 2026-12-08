@@ -268,7 +268,10 @@ impl Prepared {
         *request.headers_mut() = head.headers.clone();
 
         within_limit(limit, &head.url, self.redact_url, async {
-            let response = transport.send(request).await.map_err(|error| Error::Connection(error.for_transport(&head.url, self.redact_url)))?;
+            let response = transport
+                .send(request)
+                .await
+                .map_err(|error| Error::Connection(error.for_transport(&head.url, self.redact_url)))?;
             let (parts, mut stream) = response.into_parts();
             let url = parts
                 .extensions
@@ -280,7 +283,9 @@ impl Prepared {
             } else {
                 let mut bytes = BytesMut::new();
                 while let Some(chunk) = stream.next().await {
-                    bytes.extend_from_slice(&chunk.map_err(|error| Error::Connection(error.for_transport(&url, self.redact_url)))?);
+                    bytes.extend_from_slice(
+                        &chunk.map_err(|error| Error::Connection(error.for_transport(&url, self.redact_url)))?,
+                    );
                 }
                 Body::Read(bytes.freeze())
             };

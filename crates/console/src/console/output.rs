@@ -246,7 +246,9 @@ impl ConsoleInternals for Console {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let muted = Tone::Muted.table(self.stdout_colors());
-            table.force_no_tty().set_header(headers.into_iter().map(|header| Cell::new(header).fg(muted)));
+            table
+                .force_no_tty()
+                .set_header(headers.into_iter().map(|header| Cell::new(header).fg(muted)));
         }
         #[cfg(target_arch = "wasm32")]
         table.set_header(headers);
