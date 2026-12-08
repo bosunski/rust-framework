@@ -4,7 +4,7 @@
 > This is an experimental, independently maintained fork of [Laravel for Rust](https://github.com/laravel/rust-framework).
 > It is unaffiliated with Laravel and Cloudflare.
 
-The `workers/0.2` branch supports the Laravel 0.2 release line. The fork contains changes to boot on JavaScript Wasm and extension points for the [Workers adapter](https://github.com/bosunski/laravel-workers-adapter).
+The `workers/0.3` branch supports the Laravel 0.3 release line. The fork contains changes to boot on JavaScript Wasm and extension points for the [Workers adapter](https://github.com/bosunski/laravel-workers-adapter).
 
 Install the adapter and the matching framework revision listed in its [releases](https://github.com/bosunski/laravel-workers-adapter/releases). Report Workers-specific issues in the adapter repository. Use upstream Laravel's issue tracker and security policy for issues that also affect upstream Laravel.
 
