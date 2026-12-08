@@ -180,6 +180,10 @@ impl Run {
 
     /// Run a step whose work can be recreated on each attempt. A workflow hosted by an
     /// external step executor uses this method so its engine can retry the operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the step fails, the executor rejects it, or its output cannot be serialized or read.
     pub async fn step_with<F, W, T>(&self, name: impl Into<String>, options: StepOptions, work: F) -> Result<T>
     where
         F: Fn() -> W + Send + Sync + 'static,

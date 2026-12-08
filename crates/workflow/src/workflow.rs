@@ -61,6 +61,10 @@ pub use self::url::{Resume, ResumeUrl, resume_url, webhook_url};
 
 /// Execute a Laravel workflow's handler under an external engine in the current application
 /// scope. The caller owns run creation, terminal failure handling, and persistence.
+///
+/// # Errors
+///
+/// Returns the error from the workflow or its step executor.
 pub async fn execute<W: Workflow>(
     workflow: W,
     id: RunId,

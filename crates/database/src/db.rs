@@ -155,11 +155,11 @@ impl Entry {
         config: ConnectionConfig,
         manager: &DatabaseManager,
         mode: Mode,
-    ) -> Arc<Self> {
+    ) -> Self {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
         let pools = Pools::new(mode, &config);
-        Arc::new(Self {
+        Self {
             id: id.unwrap_or_else(|| NEXT_ID.fetch_add(1, Ordering::Relaxed)),
             name,
             driver,
@@ -171,7 +171,7 @@ impl Entry {
             diagnostics: Arc::default(),
             global_diagnostics: Arc::clone(&manager.diagnostics),
             lifecycle: Arc::clone(&manager.lifecycle),
-        })
+        }
     }
 
     fn pools(&self) -> Arc<Pools> {
@@ -303,7 +303,7 @@ impl DatabaseManager {
             let mut registry = self.registry.lock().unwrap_or_else(PoisonError::into_inner);
             let id = registry.connections.get(&name).map(Registered::id);
             let item = match DriverOptions::detect_driver(&config.source) {
-                Some(driver) => Registered::Ready(Entry::new(id, name.clone(), driver, config, self, mode)),
+                Some(driver) => Registered::Ready(Arc::new(Entry::new(id, name.clone(), driver, config, self, mode))),
                 None => Registered::Unsupported {
                     id: id.unwrap_or_else(|| NEXT_UNSUPPORTED_ID.fetch_add(1, Ordering::Relaxed)),
                     config: Box::new(config),
@@ -322,10 +322,8 @@ impl DatabaseManager {
         let mut registry = self.registry.lock().unwrap_or_else(PoisonError::into_inner);
         let id = registry.connections.get(&name).map(Registered::id);
         let mut entry = Entry::new(id, name.clone(), Driver::Sqlite, config, self, mode);
-        Arc::get_mut(&mut entry)
-            .expect("new connection is exclusively owned")
-            .external_sqlite = Some(driver::external_sqlite::ExternalSqlite(Arc::new(binding)));
-        let old = registry.connections.insert(name, Registered::Ready(entry));
+        entry.external_sqlite = Some(driver::external_sqlite::ExternalSqlite(Arc::new(binding)));
+        let old = registry.connections.insert(name, Registered::Ready(Arc::new(entry)));
         drop(registry);
         drop(old);
     }
@@ -429,14 +427,14 @@ impl DatabaseManager {
                 "database connection `on-demand` uses an unsupported or disabled driver",
             ));
         };
-        Ok(Connection::new(Entry::new(
+        Ok(Connection::new(Arc::new(Entry::new(
             None,
             "on-demand".into(),
             driver,
             config,
             self,
             Mode::Configured,
-        )))
+        ))))
     }
 
     /// How a connection named `name` connects: as configured, or as a test's.
@@ -462,9 +460,14 @@ impl DatabaseManager {
                 let id = item.id();
                 let config = item.config().clone();
                 let fresh = match DriverOptions::detect_driver(&config.source) {
-                    Some(driver) => {
-                        Registered::Ready(Entry::new(Some(id), name.to_owned(), driver, config, self, mode))
-                    }
+                    Some(driver) => Registered::Ready(Arc::new(Entry::new(
+                        Some(id),
+                        name.to_owned(),
+                        driver,
+                        config,
+                        self,
+                        mode,
+                    ))),
                     None => Registered::Unsupported {
                         id,
                         config: Box::new(config),

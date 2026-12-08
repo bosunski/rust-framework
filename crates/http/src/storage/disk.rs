@@ -74,6 +74,10 @@ pub trait StorageDriver: Send + Sync + 'static {
     fn delete<'a>(&'a self, path: &'a str) -> futures_util::future::BoxFuture<'a, Result<()>>;
 
     /// Generates a temporary URL for reading a normalized path, if configured for this disk.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the backend cannot sign a URL for this path.
     fn temporary_download_url(&self, _path: &str, _expires: SystemTime) -> Result<String> {
         Err(error::unsupported("signed downloads on this custom disk"))
     }

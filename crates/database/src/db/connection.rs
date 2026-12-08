@@ -218,6 +218,10 @@ impl Connection {
     }
 
     /// Execute prepared statements as one atomic batch on an external SQLite binding.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the connection has no external SQLite binding or the host rejects the batch.
     #[cfg(feature = "database-external-sqlite")]
     pub async fn execute_sqlite_batch(&self, statements: Vec<super::SqliteStatement>) -> Result<()> {
         let binding = self
