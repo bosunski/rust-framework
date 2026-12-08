@@ -6,6 +6,10 @@ use jiff::{Timestamp, ZonedDateTime, ZonedDateTimeArithmetic};
 
 use crate::context::{Context, Internals};
 
+#[doc(hidden)]
+pub use crate::platform_clock::Instant;
+use crate::platform_clock::system_time;
+
 /// The current time in UTC.
 ///
 /// It's the system's time, unless a test has [traveled](crate::Application::travel) to another.
@@ -37,7 +41,7 @@ pub fn now() -> ZonedDateTime {
 }
 
 pub fn system_now() -> SystemTime {
-    Context::current().map_or_else(SystemTime::now, |context| context.clock().now())
+    Context::current().map_or_else(system_time, |context| context.clock().now())
 }
 
 /// [`system_now`] as a [`Timestamp`].
@@ -69,7 +73,7 @@ pub struct Clock {
 impl Clock {
     pub fn now(&self) -> SystemTime {
         match self.stopped_at.load(Ordering::Relaxed) {
-            0 => SystemTime::now(),
+            0 => system_time(),
             stored => UNIX_EPOCH + Duration::from_nanos(stored - 1),
         }
     }
