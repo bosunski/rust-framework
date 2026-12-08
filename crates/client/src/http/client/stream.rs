@@ -265,7 +265,10 @@ async fn transport_chunk(
     span: &tracing::Span,
 ) -> Result<Option<Bytes>, Error> {
     let chunk = within_limit(idle, url, redact_url, async {
-        body.next().await.transpose().map_err(|error| Error::Connection(error.for_transport(url, redact_url)))
+        body.next()
+            .await
+            .transpose()
+            .map_err(|error| Error::Connection(error.for_transport(url, redact_url)))
     })
     .instrument(span.clone())
     .await;
