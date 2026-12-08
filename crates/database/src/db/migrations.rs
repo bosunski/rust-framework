@@ -206,6 +206,12 @@ pub struct MigrationPlan<'a> {
     statements: Vec<String>,
 }
 
+impl std::fmt::Debug for MigrationPlan<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("MigrationPlan").finish_non_exhaustive()
+    }
+}
+
 impl MigrationPlan<'_> {
     /// Add a table and its indexes using Laravel's schema builder.
     pub fn create(
