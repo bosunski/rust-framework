@@ -1271,10 +1271,9 @@ async fn prune_batches_deletes_old_batches_with_their_jobs() {
         .await
         .assert_successful()
         .assert_error_output_contains("1 finished batch deleted.");
-    assert_eq!(
-        stored_batches(&app).await,
-        [(ids[1], 2), (ids[2], 2), (ids[3], 2)].map(|(id, jobs)| (id.to_string(), jobs))
-    );
+    let mut remaining = [ids[1], ids[2], ids[3]].map(|id| (id.to_string(), 2));
+    remaining.sort_unstable();
+    assert_eq!(stored_batches(&app).await, remaining);
 
     let result = app.command("queue:prune-batches --unfinished=24 --cancelled=24").await;
     result.assert_successful();
