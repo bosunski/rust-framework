@@ -177,6 +177,11 @@ impl UploadedFile {
         ))
     }
 
+    /// Returns the file's contents.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the file can't be read.
     #[cfg(not(target_arch = "wasm32"))]
     pub async fn bytes(&self) -> std::io::Result<Vec<u8>> {
         tokio::fs::read(&self.0.path).await
