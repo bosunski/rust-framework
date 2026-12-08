@@ -284,7 +284,7 @@ pub(super) async fn within<T>(
     redact_url: bool,
     operation: impl Future<Output = reqwest::Result<T>>,
 ) -> Result<T, Error> {
-    within_limit(limit, url, async {
+    within_limit(limit, url, redact_url, async {
         operation
             .await
             .map_err(|error| Error::Connection(ConnectionError::new(url, redact_url, error)))
