@@ -219,6 +219,9 @@ laravel migrate:fresh --seed
 <a name="choosing-a-connection"></a>
 ### Choosing a connection
 
+Use `#[laravel::db::migration(connection = "reporting")]` on a migration function or a framework table macro to select its connection. When any migration names a connection, unannotated migrations belong to the default connection. The native migration commands and test database refresh use the same catalog.
+
+
 Migrations run against your default connection unless you pass `--database` to `migrate`, `migrate:fresh`, or `migrate:status`. That connection also becomes the default while the command runs, so raw `db::query!` calls inside migrations automatically target it as well:
 
 ```shell

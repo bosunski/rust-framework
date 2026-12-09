@@ -210,7 +210,11 @@ impl MigrateOptions {
             return Ok(1);
         }
 
-        let migrator = migrator(manager, self.database.as_deref(), migrations)?;
+        let (connection, migrations) = migration_target(manager, self.database.as_deref(), migrations)?;
+        let migrator = Migrator {
+            connection,
+            migrations: &migrations,
+        };
         on_database(manager, self.database, async {
             if !create_missing_database(manager, &migrator, self.force, console).await? {
                 return Ok(1);
@@ -290,7 +294,11 @@ impl Status {
         dumps: Inject<SchemaDumps>,
         console: &mut Console,
     ) -> Result<()> {
-        let migrator = migrator(&manager, self.database.as_deref(), &migrations)?;
+        let (connection, migrations) = migration_target(&manager, self.database.as_deref(), &migrations)?;
+        let migrator = Migrator {
+            connection,
+            migrations: &migrations,
+        };
         #[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
         if let Some(missing) = migrator.missing_database().await? {
             return Err(crate::error::fail(format!(
@@ -496,9 +504,17 @@ async fn migrate(
     Ok(())
 }
 
-fn migrator<'m>(manager: &DatabaseManager, database: Option<&str>, migrations: &'m Migrations) -> Result<Migrator<'m>> {
+fn migration_target(
+    manager: &DatabaseManager,
+    database: Option<&str>,
+    catalog: &Migrations,
+) -> Result<(crate::db::Connection, Migrations)> {
     let connection = connection(manager, database)?;
-    Ok(Migrator { connection, migrations })
+    // An entirely untargeted catalog can still be replayed with --database.
+    let include_untargeted =
+        !catalog.has_connection_targets() || connection.name() == manager.default_connection_name();
+    let migrations = catalog.for_connection(connection.name(), include_untargeted);
+    Ok((connection, migrations))
 }
 
 /// The `--database` connection, or the default one.

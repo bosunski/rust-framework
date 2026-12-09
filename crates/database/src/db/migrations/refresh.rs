@@ -104,8 +104,9 @@ pub async fn refresh(
 ) -> Result<()> {
     let name = manager.default_connection_name();
     let entry = manager.entry(&name)?;
+    let migrations = migrations.for_connection(&name, true);
     let target = Build {
-        migrations,
+        migrations: &migrations,
         dump: dumps.for_connection(&name, &entry.base_path)?,
     };
     let slot = Slot::lease(&entry, migrations.unit_tests, seed.map(|seed| seed.name))?;

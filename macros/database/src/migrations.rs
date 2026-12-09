@@ -82,18 +82,27 @@ pub(crate) fn expand(input: Input) -> syn::Result<TokenStream> {
             continue;
         };
 
-        let (step, wrapper, target) = match migrate(&file.name, &source.items).map_err(error)? {
-            Migrate::Function(function) => {
-                let (step, wrapper) = step(&file.name, function, &module, index)?;
-                let target = migration_connection(&function.attrs)?
-                    .map_or_else(|| quote! { None }, |name| quote! { Some(#name) });
-                (step, wrapper, target)
-            }
+        let ((step, wrapper), connection) = match migrate(&file.name, &source.items).map_err(error)? {
+            Migrate::Function(function) => (
+                step(&file.name, function, &module, index)?,
+                migration_connection(&function.attrs)?,
+            ),
             Migrate::Macro => {
-                let (step, wrapper) = transaction_step(&module, &format_ident!("migrate"), index);
-                (step, wrapper, quote! { None })
+                let attributes = source
+                    .items
+                    .iter()
+                    .filter_map(|item| match item {
+                        Item::Macro(item) if item.ident.is_none() => Some(&item.attrs),
+                        _ => None,
+                    })
+                    .flatten();
+                (
+                    transaction_step(&module, &format_ident!("migrate"), index),
+                    migration_connection(attributes)?,
+                )
             }
         };
+        let target = connection.map_or_else(|| quote! { None }, |name| quote! { Some(#name) });
         let migration_name = &file.name;
         wrappers.push(wrapper);
         migrations.push(quote! { ::laravel::db::__Migration::__new(#migration_name, #step).__on_connection(#target) });
@@ -191,7 +200,7 @@ pub(crate) fn connection_target(input: syn::parse::ParseStream<'_>) -> syn::Resu
     Ok(name)
 }
 
-fn migration_connection(attributes: &[syn::Attribute]) -> syn::Result<Option<LitStr>> {
+fn migration_connection<'a>(attributes: impl IntoIterator<Item = &'a syn::Attribute>) -> syn::Result<Option<LitStr>> {
     let mut connection = None;
     for attr in attributes {
         if attr
