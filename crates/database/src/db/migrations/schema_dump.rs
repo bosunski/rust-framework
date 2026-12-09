@@ -426,18 +426,19 @@ impl Client {
 
     #[cfg(feature = "database-sqlite")]
     fn sqlite(connection: &Connection) -> Result<Self> {
-        let options = match DriverOptions::resolve(&connection.writer_source(), &connection.base_path(), None)? {
-            DriverOptions::Sqlite(options) => options,
+        match DriverOptions::resolve(&connection.writer_source(), &connection.base_path(), None)? {
+            DriverOptions::Sqlite(options) => {
+                let mut client = Self::new(vec![options.filename.as_os_str().into()], Vec::new());
+                client.in_memory = options.in_memory || options.filename == Path::new(":memory:");
+                Ok(client)
+            }
             #[cfg(any(
                 feature = "database-postgres",
                 feature = "database-mysql",
                 feature = "database-external-sqlite"
             ))]
-            _ => return Err(crate::error::fail("database connection doesn't use SQLite")),
-        };
-        let mut client = Self::new(vec![options.filename.as_os_str().into()], Vec::new());
-        client.in_memory = options.in_memory || options.filename == Path::new(":memory:");
-        Ok(client)
+            _ => Err(crate::error::fail("database connection doesn't use SQLite")),
+        }
     }
 
     /// `mysqldump` with the flags every dump uses, retried without `--column-statistics=0` or
