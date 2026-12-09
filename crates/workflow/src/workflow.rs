@@ -42,9 +42,9 @@ pub use self::fake::Fakes;
 pub use self::fake::{WorkflowFake, fake};
 pub use self::id::RunId;
 pub use self::info::{RunInfo, StepInfo};
-pub use self::registration::Workflow;
 #[doc(hidden)]
 pub use self::registration::{__Registration, __WorkflowResult};
+pub use self::registration::{Workflow, registered_names};
 pub use self::run::{
     CurrentStep, Inbox, Run, Sleep, Step, StepExecutor, StepFailed, StepOptions, StepWork, TimedWait, Wait,
     current_step, fatal, retry_after,
@@ -77,6 +77,27 @@ pub async fn execute<W: Workflow>(
         return Err(error.clone());
     }
     output
+}
+
+/// Restore and execute a registered workflow by name under an external step engine.
+///
+/// # Errors
+///
+/// Returns an error for an unknown workflow, invalid input, or failed execution.
+pub async fn execute_registered(
+    name: &str,
+    input: serde_json::Value,
+    id: RunId,
+    started_at: crate::time::Timestamp,
+    executor: Arc<dyn StepExecutor>,
+) -> Result<serde_json::Value> {
+    let registration = registration::__Registration::find(name)?;
+    let run = Arc::new(Run::external(id, registration.name(), started_at, executor));
+    let output = registration.advance(input, run.clone()).await?.await;
+    if let Some(run::Ending::Broken(error)) = &run.state().ending {
+        return Err(error.clone());
+    }
+    Ok(serde_json::from_str(&output?)?)
 }
 
 /// Make a [`Queueable`](crate::queue::Queueable) struct a durable workflow.

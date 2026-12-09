@@ -177,6 +177,14 @@ fn registry() -> &'static HashMap<&'static str, &'static __Registration> {
     &REGISTRY
 }
 
+/// Names of the workflows linked into this application, in lexical order.
+#[must_use]
+pub fn registered_names() -> Vec<&'static str> {
+    let mut names: Vec<_> = registry().keys().copied().collect();
+    names.sort_unstable();
+    names
+}
+
 pub(super) fn check_names() -> Result<(), String> {
     crate::queue::duplicate_names(
         "workflows",
