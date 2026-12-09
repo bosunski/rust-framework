@@ -104,6 +104,8 @@ impl Connection {
     /// Acquire from `side`'s pools. A lost connection replaces the pools and closes the old ones,
     /// which fails every wait on them, so a closed wait moves to the new pools.
     pub(super) async fn acquire_from_pools(&self, side: Side<'_>) -> Result<Lease> {
+        #[cfg(feature = "database-external-sqlite")]
+        super::callbacks::check_interactive_access()?;
         let pools = self.entry.pools();
         let acquired = self.acquire_in(&pools, side).await;
         let current = self.entry.pools();
@@ -224,6 +226,7 @@ impl Connection {
     /// Returns an error when the connection has no external SQLite binding or the host rejects the batch.
     #[cfg(feature = "database-external-sqlite")]
     pub async fn execute_sqlite_batch(&self, statements: Vec<super::SqliteStatement>) -> Result<()> {
+        super::callbacks::check_interactive_access()?;
         let binding = self
             .entry
             .external_sqlite

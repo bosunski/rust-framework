@@ -187,6 +187,8 @@ impl Source<'_> {
     }
 
     fn resolve(&mut self, sql: &str) -> Result<()> {
+        #[cfg(feature = "database-external-sqlite")]
+        super::callbacks::check_interactive_access()?;
         if let Self::Connection(connection) = self
             && let Some(joined) = connection.joined(Some(sql))?
         {

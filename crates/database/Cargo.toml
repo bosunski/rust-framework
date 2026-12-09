@@ -20,7 +20,7 @@ doc = false
 database = ["dep:async-stream", "dep:fake", "dep:regex", "dep:tempfile", "laravel_core/database"]
 database-mysql = ["database", "dep:mysql_async", "laravel_core/database-mysql"]
 database-postgres = ["database", "dep:bytes", "dep:rustls", "dep:rustls-native-certs", "dep:tokio-postgres", "dep:tokio-postgres-rustls", "dep:tokio-rustls", "dep:webpki-roots", "laravel_core/database-postgres"]
-database-external-sqlite = ["database"]
+database-external-sqlite = ["database", "laravel_core/database-external-sqlite"]
 database-sqlite = ["database", "dep:rusqlite", "laravel_core/database-sqlite"]
 inertia = ["dep:inertia-laravel-rust", "laravel_core/inertia"]
 

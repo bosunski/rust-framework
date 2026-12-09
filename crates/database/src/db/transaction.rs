@@ -89,7 +89,12 @@ where
     F: AsyncFnOnce(&mut Transaction<'_>) -> Result<T>,
 {
     let mut transaction = begin.await?;
-    match callbacks::scope(Arc::clone(&transaction.level.frame), callback(&mut transaction)).await {
+    match callbacks::scope(
+        Arc::clone(&transaction.mode.live()?.level.frame),
+        callback(&mut transaction),
+    )
+    .await
+    {
         Ok(value) => transaction.commit().await.map(|()| value),
         Err(error) => {
             transaction.rollback_after_error(&error).await?;
@@ -128,16 +133,50 @@ where
 /// with these methods, not with SQL such as `COMMIT`.
 pub struct Transaction<'c> {
     connection: Connection,
+    mode: Mode<'c>,
+}
+
+struct Live {
     level: Level,
     active: ActiveTransaction,
-    parent: PhantomData<&'c mut ()>,
+}
+
+enum Mode<'c> {
+    Live(Live, PhantomData<&'c mut ()>),
+    #[cfg(feature = "database-external-sqlite")]
+    Schema(&'c mut Vec<String>),
+}
+
+impl Mode<'_> {
+    fn live(&self) -> Result<&Live> {
+        match self {
+            Self::Live(live, _) => Ok(live),
+            #[cfg(feature = "database-external-sqlite")]
+            Self::Schema(_) => Err(schema_only_error()),
+        }
+    }
+
+    fn into_live(self) -> Result<Live> {
+        match self {
+            Self::Live(live, _) => Ok(live),
+            #[cfg(feature = "database-external-sqlite")]
+            Self::Schema(_) => Err(schema_only_error()),
+        }
+    }
+}
+
+#[cfg(feature = "database-external-sqlite")]
+fn schema_only_error() -> Error {
+    crate::error::fail(
+        "external SQLite migrations support schema changes that can be batched; interactive database operations require a native connection",
+    )
 }
 
 impl fmt::Debug for Transaction<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Transaction")
             .field("connection", &self.connection)
-            .field("level", &self.level.pinned.depth)
+            .field("level", &self.level())
             .finish_non_exhaustive()
     }
 }
@@ -172,23 +211,53 @@ impl<'c> Transaction<'c> {
         let active = ActiveTransaction::new(connection.entry.routing());
         Ok(Self {
             connection,
-            level: Level {
-                pinned,
-                frame,
-                open: true,
-            },
-            active,
-            parent: PhantomData,
+            mode: Mode::Live(
+                Live {
+                    level: Level {
+                        pinned,
+                        frame,
+                        open: true,
+                    },
+                    active,
+                },
+                PhantomData,
+            ),
         })
+    }
+
+    #[cfg(feature = "database-external-sqlite")]
+    pub(super) async fn plan_schema(
+        connection: Connection,
+        step: super::migrations::TransactionStep,
+    ) -> Result<Vec<String>> {
+        let mut statements = Vec::new();
+        let mut tx = Transaction {
+            connection,
+            mode: Mode::Schema(&mut statements),
+        };
+        callbacks::planning_schema(step(&mut tx)).await?;
+        Ok(statements)
+    }
+
+    #[cfg(feature = "database-external-sqlite")]
+    pub(super) fn schema_statements(&mut self) -> Option<&mut Vec<String>> {
+        match &mut self.mode {
+            Mode::Schema(statements) => Some(statements),
+            Mode::Live(..) => None,
+        }
     }
 
     /// Start a raw SQL query on this transaction's connection, with the backend's own placeholders.
     /// The query borrows the transaction until it runs or drops.
     #[track_caller]
     pub fn query(&mut self, sql: impl SqlSafeStr) -> Query<'_> {
+        let live = match self.mode.live() {
+            Ok(live) => live,
+            Err(error) => return Query::failed(error),
+        };
         Query::new(
             Source::Transaction {
-                pinned: self.level.pinned.clone(),
+                pinned: live.level.pinned.clone(),
                 entry: Arc::clone(&self.connection.entry),
                 joined: false,
                 parent: PhantomData,
@@ -211,7 +280,11 @@ impl<'c> Transaction<'c> {
     /// Return the nesting level: 1 for a root transaction, and 2 or more for a savepoint.
     #[must_use]
     pub fn level(&self) -> usize {
-        self.level.pinned.depth
+        match &self.mode {
+            Mode::Live(live, _) => live.level.pinned.depth,
+            #[cfg(feature = "database-external-sqlite")]
+            Mode::Schema(_) => 1,
+        }
     }
 
     /// Begin a savepoint inside this transaction. Committing the savepoint releases it, and its writes
@@ -223,11 +296,12 @@ impl<'c> Transaction<'c> {
     /// savepoint, or a [`before_starting_transaction`](super::DatabaseManager::before_starting_transaction)
     /// guard rejects it.
     pub async fn begin(&mut self) -> Result<Transaction<'_>> {
-        self.connection.entry.before_transaction(self.level())?;
+        let level = &self.mode.live()?.level;
+        self.connection.entry.before_transaction(level.pinned.depth)?;
         Transaction::new(
             self.connection.clone(),
-            self.level.pinned.clone(),
-            Some(Arc::clone(&self.level.frame)),
+            level.pinned.clone(),
+            Some(Arc::clone(&level.frame)),
         )
         .await
     }
@@ -245,7 +319,10 @@ impl<'c> Transaction<'c> {
     where
         F: AsyncFnOnce(&mut Transaction<'_>) -> Result<T>,
     {
-        callbacks::scope(Arc::clone(&self.level.frame), async move { callback(self).await }).await
+        callbacks::scope(Arc::clone(&self.mode.live()?.level.frame), async move {
+            callback(self).await
+        })
+        .await
     }
 
     /// Run `callback` once the outermost transaction commits. A rollback discards it. Unlike
@@ -261,7 +338,7 @@ impl<'c> Transaction<'c> {
         F: FnOnce() -> Fut + Send + 'static,
         Fut: Future<Output = Result<()>> + Send + 'static,
     {
-        callbacks::register(Some(Arc::clone(&self.level.frame)), callback).await
+        callbacks::register(Some(Arc::clone(&self.mode.live()?.level.frame)), callback).await
     }
 
     /// Commit the transaction, or release the savepoint. A root commit then runs its after-commit work.
@@ -274,25 +351,15 @@ impl<'c> Transaction<'c> {
     /// [`AfterCommitError`](super::AfterCommitError) means the commit succeeded and after-commit work
     /// failed, so don't run the transaction again.
     pub async fn commit(self) -> Result<()> {
-        if self.level.pinned.depth > 1 {
-            return self.finish_commit().await.map(drop);
+        let live = self.mode.into_live()?;
+        if live.level.pinned.depth > 1 {
+            return live.finish_commit(self.connection).await.map(drop);
         }
+        let root = live.finish_commit(self.connection);
 
         // A root commit and the hand-off of its after-commit work run in a task of their own, so a caller
         // that stops waiting, such as a handler whose client disconnected, can't commit the data and drop
         // the work that depends on it.
-        let Self {
-            connection,
-            level,
-            active,
-            parent: _,
-        } = self;
-        let root = Transaction::<'static> {
-            connection,
-            level,
-            active,
-            parent: PhantomData,
-        };
         let context = crate::context::Context::current();
         let work = context.as_ref().and_then(crate::context::Context::committed_work);
         let cut_off = context.as_ref().map(crate::context::Context::cutting_off);
@@ -301,8 +368,8 @@ impl<'c> Transaction<'c> {
             let _work = work;
             let _running = running;
             let callbacks = match context {
-                Some(context) => context.scope(root.finish_commit()).await?,
-                None => root.finish_commit().await?,
+                Some(context) => context.scope(root).await?,
+                None => root.await?,
             };
             if callbacks.is_empty() {
                 return Ok(());
@@ -313,23 +380,37 @@ impl<'c> Transaction<'c> {
         task.await.unwrap_or_else(|error| Err(error.into()))
     }
 
-    async fn finish_commit(mut self) -> Result<Vec<callbacks::Callback>> {
+    /// Roll back the transaction or savepoint and discard its after-commit work. Its writes still
+    /// count as writes for sticky reads.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the database can't roll back, or when a savepoint begun inside this one is
+    /// still open, which leaves the transaction unusable.
+    pub async fn rollback(self) -> Result<()> {
+        self.mode.into_live()?.roll_back(&self.connection, None).await
+    }
+
+    pub(super) async fn rollback_after_error(self, error: &Error) -> Result<()> {
+        self.mode.into_live()?.roll_back(&self.connection, Some(error)).await
+    }
+}
+
+impl Live {
+    async fn finish_commit(mut self, connection: Connection) -> Result<Vec<callbacks::Callback>> {
         let committed = match self.level.pinned.lock().await {
-            Ok(mut locked) => locked
-                .lifecycle(Lifecycle::Commit, &self.connection.entry)
-                .await
-                .map(Ok),
+            Ok(mut locked) => locked.lifecycle(Lifecycle::Commit, &connection.entry).await.map(Ok),
             Err(unusable) => Ok(Err(unusable)),
         };
         match committed {
-            Ok(Ok(committed)) => self.connection.entry.record_query(&committed),
+            Ok(Ok(committed)) => connection.entry.record_query(&committed),
             Ok(Err(unusable)) => {
-                self.rollback().await?;
+                self.roll_back(&connection, None).await?;
                 return Err(unusable);
             }
             Err(error) => {
                 if rejected_by_database(&error) {
-                    self.rollback_after_error(&error).await?;
+                    self.roll_back(&connection, Some(&error)).await?;
                 }
                 return Err(error);
             }
@@ -343,22 +424,7 @@ impl<'c> Transaction<'c> {
         Ok(frame.commit())
     }
 
-    /// Roll back the transaction or savepoint and discard its after-commit work. Its writes still
-    /// count as writes for sticky reads.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the database can't roll back, or when a savepoint begun inside this one is
-    /// still open, which leaves the transaction unusable.
-    pub async fn rollback(self) -> Result<()> {
-        self.roll_back(None).await
-    }
-
-    pub(super) async fn rollback_after_error(self, error: &Error) -> Result<()> {
-        self.roll_back(Some(error)).await
-    }
-
-    async fn roll_back(mut self, error: Option<&Error>) -> Result<()> {
+    async fn roll_back(mut self, connection: &Connection, error: Option<&Error>) -> Result<()> {
         let rolled_back = async {
             let Some(mut locked) = self.level.pinned.lock_for_rollback().await else {
                 return Ok(None);
@@ -373,16 +439,13 @@ impl<'c> Transaction<'c> {
                 locked.physical.state = State::Uncertain(Uncertainty::Abandoned);
                 return Err(error);
             }
-            locked
-                .lifecycle(Lifecycle::Rollback, &self.connection.entry)
-                .await
-                .map(Some)
+            locked.lifecycle(Lifecycle::Rollback, &connection.entry).await.map(Some)
         }
         .await;
         self.level.open = false;
         self.level.frame.abort();
         if let Ok(Some(rolled_back)) = &rolled_back {
-            self.connection.entry.record_query(rolled_back);
+            connection.entry.record_query(rolled_back);
         }
         rolled_back.map(drop)
     }
@@ -926,5 +989,48 @@ impl Drop for ForeignKeysOff {
         if let Some(pinned) = &self.pinned {
             pinned.shared.abandoned.store(true, Ordering::Release);
         }
+    }
+}
+
+#[cfg(all(test, feature = "database-external-sqlite", feature = "database-sqlite"))]
+mod migration_tests {
+    use super::*;
+    use crate::config::database::{ConnectionConfig, Database};
+    use crate::db::DatabaseManager;
+
+    fn connection() -> Result<Connection> {
+        DatabaseManager::new(&Database::default(), ".").connect(ConnectionConfig::new("sqlite::memory:"))
+    }
+
+    #[tokio::test]
+    async fn an_interactive_read_discards_preceding_schema_changes() -> Result<()> {
+        let db = connection()?;
+        let error = Transaction::plan_schema(db.clone(), |tx| {
+            Box::pin(async move {
+                tx.schema()
+                    .create("notes", |table| {
+                        table.id();
+                    })
+                    .await?;
+                tx.query("select count(*) from notes").select().await?;
+                Ok(())
+            })
+        })
+        .await
+        .expect_err("the migration needs an interactive read");
+        assert!(error.to_string().contains("interactive database operations"));
+        assert!(!db.schema().has_table("notes").await?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn implicit_queries_cannot_escape_the_schema_batch() -> Result<()> {
+        let db = connection()?;
+        let error = callbacks::planning_schema(db.query("create table escaped (id integer)").statement())
+            .await
+            .expect_err("implicit writes must not execute while planning");
+        assert!(error.to_string().contains("interactive database operations"));
+        assert!(!db.schema().has_table("escaped").await?);
+        Ok(())
     }
 }
