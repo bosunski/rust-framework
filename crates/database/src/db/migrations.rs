@@ -406,7 +406,7 @@ impl<'m> Migrator<'m> {
             Ok(true)
         };
         run.await
-            .map_err(|error| error.for_boot(format!("migration `{name}` failed")))
+            .map_err(|error: crate::Error| error.for_boot(format!("migration `{name}` failed")))
     }
 
     #[cfg(feature = "database-external-sqlite")]
