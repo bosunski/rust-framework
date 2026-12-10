@@ -362,17 +362,21 @@ impl Change<'_> {
     /// they run.
     pub fn to_sql(&self) -> Result<Vec<String>> {
         let steps = compile::plan(self.on.driver(), &self.operation).map_err(|error| error.at(self.location))?;
-        steps
-            .into_iter()
-            .map(|step| match step {
-                Step::Sql(sql) => Ok(sql),
-                Step::Sqlite(_) => Err(crate::error::fail(
-                    "SQLite makes this change from the table's current definition, so it has no SQL until it runs",
-                )
-                .at(self.location)),
-            })
-            .collect()
+        static_statements(steps, self.location)
     }
+}
+
+fn static_statements(steps: Vec<Step>, location: &'static Location<'static>) -> Result<Vec<String>> {
+    steps
+        .into_iter()
+        .map(|step| match step {
+            Step::Sql(sql) => Ok(sql),
+            Step::Sqlite(_) => Err(crate::error::fail(
+                "SQLite makes this change from the table's current definition, so it has no SQL until it runs",
+            )
+            .at(location)),
+        })
+        .collect()
 }
 
 impl<'a> IntoFuture for Change<'a> {
@@ -393,7 +397,14 @@ impl<'a> IntoFuture for Change<'a> {
                         .await
                         .map_err(|error| error.at(location))
                 }
-                On::Transaction(tx) if tx.driver() == Driver::Sqlite => sqlite_steps(tx, location, steps).await,
+                On::Transaction(tx) if tx.driver() == Driver::Sqlite => {
+                    #[cfg(feature = "database-external-sqlite")]
+                    if let Some(statements) = tx.schema_statements() {
+                        statements.extend(static_statements(steps, location)?);
+                        return Ok(());
+                    }
+                    sqlite_steps(tx, location, steps).await
+                }
                 mut on => {
                     for step in steps {
                         let Step::Sql(sql) = step else {
@@ -562,12 +573,19 @@ impl On<'_> {
 
 /// A transaction, erased so [`Schema`] needs one lifetime.
 trait Statements {
+    #[cfg(feature = "database-external-sqlite")]
+    fn schema_statements(&mut self) -> Option<&mut Vec<String>>;
     fn driver(&self) -> Driver;
     fn time_precision(&self) -> u8;
     fn query(&mut self, sql: String) -> Query<'_>;
 }
 
 impl Statements for Transaction<'_> {
+    #[cfg(feature = "database-external-sqlite")]
+    fn schema_statements(&mut self) -> Option<&mut Vec<String>> {
+        Self::schema_statements(self)
+    }
+
     fn driver(&self) -> Driver {
         Self::driver(self)
     }

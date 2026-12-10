@@ -19,6 +19,8 @@ db::migrations!(fn framework = "tests/fixtures/migrations/framework");
 db::migrations!(fn failing = "tests/fixtures/migrations/failing");
 db::migrations!(fn failing_connection = "tests/fixtures/migrations/failing-connection");
 
+db::migrations!(fn reporting = "tests/fixtures/migrations/reporting");
+
 fn memory() -> ConnectionConfig {
     let mut config = ConnectionConfig::new("sqlite::memory:").initialize("PRAGMA foreign_keys = ON");
     config.max_connections = 1;
@@ -401,6 +403,27 @@ async fn the_database_option_migrates_another_connection() -> laravel::Result<()
     app.command("migrate --database reporting").await.assert_successful();
     assert_eq!(recorded(&app, "reporting").await?, ran(&[(USERS, 1), (INDEX, 1)]));
     assert_eq!(schema(&app, "primary").await?, Vec::<String>::new());
+    Ok(())
+}
+
+#[tokio::test]
+async fn annotated_migrations_follow_the_selected_connection() -> laravel::Result<()> {
+    let app = application("testing", [users(), reporting()]);
+    let cache = "2026_03_01_000000_create_cache";
+
+    let status = app.command("migrate:status --database reporting").await;
+    status.assert_successful();
+    assert_eq!(status_line(status.output(), cache), format!("{cache} pending"));
+    assert!(status_line(status.output(), USERS).is_empty());
+
+    app.command("migrate").await.assert_successful();
+    assert_eq!(recorded(&app, "primary").await?, ran(&[(USERS, 1), (INDEX, 1)]));
+
+    app.command("migrate:fresh --database reporting")
+        .await
+        .assert_successful();
+    assert_eq!(recorded(&app, "reporting").await?, ran(&[(cache, 1)]));
+
     Ok(())
 }
 

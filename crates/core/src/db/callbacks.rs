@@ -16,6 +16,27 @@ tokio::task_local! {
     static COMMITS: Arc<Commits>;
 }
 
+#[cfg(feature = "database-external-sqlite")]
+tokio::task_local! {
+    static PLANNING_SCHEMA: ();
+}
+
+/// Collect declarative schema changes without executing queries or after-commit work.
+#[cfg(feature = "database-external-sqlite")]
+pub async fn planning_schema<F: Future>(future: F) -> F::Output {
+    PLANNING_SCHEMA.scope((), future).await
+}
+
+#[cfg(feature = "database-external-sqlite")]
+pub fn check_interactive_access() -> Result<()> {
+    if PLANNING_SCHEMA.try_with(|()| ()).is_ok() {
+        return Err(crate::error::fail(
+            "interactive database operations are unavailable while planning an external SQLite migration",
+        ));
+    }
+    Ok(())
+}
+
 /// Root commits begun while a future runs, so work that must follow them, such as releasing a cache
 /// lock after its caller stops waiting, can wait for them. A commit runs in a task of its own, so it
 /// can outlive the future that began it.
@@ -451,6 +472,8 @@ where
     F: FnOnce() -> Fut + Send + 'static,
     Fut: Future<Output = Result<()>> + Send + 'static,
 {
+    #[cfg(feature = "database-external-sqlite")]
+    check_interactive_access()?;
     let context = Context::current().map(Context::without_database_transaction);
     let callback: Callback = Box::new(move || {
         Box::pin(async move {

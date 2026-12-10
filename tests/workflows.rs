@@ -1771,4 +1771,20 @@ async fn external_workflow_can_recreate_a_step_with_an_active_laravel_context() 
 
     assert_eq!(output, "report ready");
     assert_eq!(records(&app).await, vec![format!("{id}:read report"); 2]);
+
+    assert!(workflow::registered_names().contains(&"test.external.report"));
+    let output = app
+        .scope(async || {
+            workflow::execute_registered(
+                "test.external.report",
+                serde_json::json!({}),
+                id,
+                time,
+                Arc::new(RetryOnce),
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(output, serde_json::json!("report ready"));
 }

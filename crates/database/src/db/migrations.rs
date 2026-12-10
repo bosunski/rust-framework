@@ -187,13 +187,16 @@ impl Migration {
 #[doc(hidden)]
 pub type StepFuture<'a> = Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
 
+#[doc(hidden)]
+pub type TransactionStep = for<'a, 'b> fn(&'a mut Transaction<'b>) -> StepFuture<'a>;
+
 /// How a migration's `migrate` function runs, which its parameter type decides.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug)]
 pub enum Step {
     /// A `migrate` function that takes `&mut Transaction<'_>` runs in a transaction, which
     /// also writes the `migrations` row.
-    Transaction(for<'a, 'b> fn(&'a mut Transaction<'b>) -> StepFuture<'a>),
+    Transaction(TransactionStep),
     /// A `migrate` function that takes `&Connection` runs without a transaction. The migrator
     /// writes the `migrations` row after the function succeeds.
     Connection(for<'a> fn(&'a Connection) -> StepFuture<'a>),
@@ -363,15 +366,13 @@ impl<'m> Migrator<'m> {
     async fn run(&self, migration: &Migration, batch: i64) -> Result<bool> {
         let name = migration.name;
         let run = async {
-            #[cfg(feature = "database-external-sqlite")]
-            if self.connection.is_sqlite_binding() && !matches!(migration.step, Step::Plan(_)) {
-                return Err(crate::error::fail(
-                    "migrations on an external SQLite binding must use MigrationPlan",
-                ));
-            }
-
             match migration.step {
                 Step::Transaction(step) => {
+                    #[cfg(feature = "database-external-sqlite")]
+                    if self.connection.is_sqlite_binding() {
+                        let sql = Transaction::plan_schema(self.connection.clone(), step).await?;
+                        return self.run_binding_plan(sql, name, batch).await;
+                    }
                     super::schema::transaction(&self.connection, async |tx| {
                         step(tx).await?;
                         record(tx, name, batch).await
@@ -379,6 +380,12 @@ impl<'m> Migrator<'m> {
                     .await?;
                 }
                 Step::Connection(step) => {
+                    #[cfg(feature = "database-external-sqlite")]
+                    if self.connection.is_sqlite_binding() {
+                        return Err(crate::error::fail(
+                            "external SQLite migrations require a transactional schema migration",
+                        ));
+                    }
                     step(&self.connection).await?;
                     self.connection
                         .transaction(async |tx| record(tx, name, batch).await)
