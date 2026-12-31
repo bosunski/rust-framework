@@ -23,7 +23,7 @@ database-mysql = ["database"]
 database-postgres = ["database"]
 database-sqlite = ["database"]
 inertia = []
-opentelemetry = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:tracing-opentelemetry"]
+opentelemetry = ["dep:getrandom03", "dep:opentelemetry", "dep:opentelemetry_sdk", "dep:tracing-opentelemetry"]
 
 [dependencies]
 aes.workspace = true
@@ -39,25 +39,31 @@ cbc.workspace = true
 cookie.workspace = true
 deunicode.workspace = true
 dotenvy.workspace = true
+fixed_decimal.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
 hex.workspace = true
 hmac.workspace = true
 http.workspace = true
 http-body.workspace = true
+icu_locale_core.workspace = true
+icu_locale_fallback.workspace = true
+icu_plurals.workspace = true
 idna.workspace = true
 indexmap.workspace = true
 inventory.workspace = true
 jiff.workspace = true
 log.workspace = true
+laravel_inflector.workspace = true
 laravel-rust-macros.workspace = true
 opentelemetry = { workspace = true, optional = true }
 opentelemetry_sdk = { workspace = true, optional = true }
-pluralizer.workspace = true
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha1.workspace = true
 sha2.workspace = true
+subtle.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 tracing-opentelemetry = { workspace = true, optional = true }
@@ -76,6 +82,9 @@ rustls.workspace = true
 tokio.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { workspace = true, features = ["wasm_js"] }
+# The OpenTelemetry SDK still uses rand 0.9.
+getrandom03 = { workspace = true, features = ["wasm_js"], optional = true }
 tokio = { version = "1", features = ["rt", "io-util", "macros", "sync", "time"] }
 wasm-bindgen-futures = "0.4"
 worker = "=0.9.0"

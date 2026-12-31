@@ -334,7 +334,7 @@ fn validate_reverb(settings: &crate::config::broadcasting::Reverb) -> std::resul
         );
     }
 
-    if settings.timeout.is_zero() || std::time::Instant::now().checked_add(*settings.timeout).is_none() {
+    if settings.timeout.is_zero() || crate::clock::Instant::now().checked_add(*settings.timeout).is_none() {
         return Err("Reverb requires a finite, nonzero request timeout".into());
     }
 

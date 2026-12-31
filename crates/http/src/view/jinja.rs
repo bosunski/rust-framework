@@ -10,7 +10,7 @@ use minijinja::{AutoEscape, Environment, ErrorKind, Output, State, UndefinedBeha
 
 use super::{DataLayers, Engine, Format, Html, Template, TemplateError, ViewFinder};
 use crate::error::Result;
-use crate::html::escape;
+use crate::html::{escape, write_escaped};
 use crate::session::Session;
 
 pub(crate) type Configure = Arc<dyn Fn(&mut Environment<'static>) + Send + Sync>;
@@ -161,6 +161,9 @@ impl MiniJinja {
                 .map(|head| Value::from_safe_string(head.into_string()))
                 .map_err(|error| helper_error(&error))
         });
+        environment.add_function("__", translate);
+        environment.add_function("trans_choice", translate_choice);
+        environment.add_function("mail_locale", || crate::lang::locale().replace('_', "-"));
         environment.add_function("url", |path: &str| crate::url::to(path));
         environment.add_function("route", routes::route);
         environment.add_function("attributes", attributes::attributes);
@@ -201,6 +204,43 @@ impl MiniJinja {
     }
 }
 
+/// `__("Welcome back, :name!", name=user.name)`: the text in the current language, with its
+/// placeholders filled in from the keyword arguments.
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "MiniJinja passes keyword arguments by value"
+)]
+fn translate(text: &str, values: Kwargs) -> Result<String, minijinja::Error> {
+    Ok(crate::lang::replace(
+        &crate::lang::translate(text),
+        &replacements(&values)?,
+    ))
+}
+
+/// `trans_choice(count, ":count comment", ":count comments")`: the form for `count` in the current
+/// language, with its placeholders filled in from the count and the keyword arguments.
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "MiniJinja passes keyword arguments by value"
+)]
+fn translate_choice(count: Value, singular: &str, plural: &str, values: Kwargs) -> Result<String, minijinja::Error> {
+    if !count.is_number() {
+        return Err(minijinja::Error::new(
+            ErrorKind::InvalidOperation,
+            format!("`trans_choice` needs a number to count by, not {}", count.kind()),
+        ));
+    }
+
+    Ok(crate::lang::choose(count, singular, plural, &replacements(&values)?))
+}
+
+fn replacements(values: &Kwargs) -> Result<Vec<(&str, String)>, minijinja::Error> {
+    values
+        .args()
+        .map(|name| Ok((name, value_text(&values.get::<Value>(name)?))))
+        .collect()
+}
+
 impl Default for MiniJinja {
     fn default() -> Self {
         Self::new()
@@ -231,6 +271,7 @@ impl Engine for MiniJinja {
             Value::from_serialize(layers.view),
             error_context(&layers),
             Value::from(markup),
+            Value::from_iter(template.values.iter().cloned()),
         ]);
 
         let failed = |error: minijinja::Error| template_error(error, template, &prepared.environment);
@@ -439,7 +480,7 @@ fn format(output: &mut Output<'_>, state: &State<'_, '_>, value: &Value) -> Resu
         return minijinja::escape_formatter(output, state, value);
     }
     match value.as_str() {
-        Some(text) => Ok(output.write_str(&escape(text))?),
+        Some(text) => Ok(write_escaped(text, output)?),
         None => minijinja::escape_formatter(output, state, value),
     }
 }
@@ -454,12 +495,15 @@ fn escape_filter(value: &Value) -> Result<Value, minijinja::Error> {
     if value.is_undefined() {
         return Err(minijinja::Error::from(ErrorKind::UndefinedError));
     }
-    let text = if value.is_none() {
+    Ok(Value::from_safe_string(escape(&value_text(value))))
+}
+
+fn value_text(value: &Value) -> String {
+    if value.is_none() {
         String::new()
     } else {
         value.to_string()
-    };
-    Ok(Value::from_safe_string(escape(&text)))
+    }
 }
 
 fn template_error(error: minijinja::Error, template: &Template<'_>, environment: &Environment<'_>) -> crate::Error {
@@ -525,6 +569,7 @@ fn hidden_helpers<'e>(
                 .iter()
                 .any(|layer| layer.contains_key(*name))
                 || layers.markup.iter().any(|(markup, _)| markup == name)
+                || template.values.iter().any(|(value, _)| value == name)
         })
         .collect();
     hidden.sort_unstable();

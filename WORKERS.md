@@ -1,6 +1,6 @@
 # Maintaining the Workers fork
 
-The adapter supports one Laravel release line at a time. The active release is Laravel 0.3 on `workers/0.3`. The `workers/0.2` branch and its release tags remain available for apps pinned to Laravel 0.2. Keep Cloudflare bindings and deployment code in the adapter. When upstream adopts an equivalent fix, remove the corresponding fork patch on the next upgrade.
+The adapter supports one Laravel release line at a time. The active release is Laravel 0.7 on `workers/0.7`. The `workers/0.3` and `workers/0.2` branches and their release tags remain available for pinned applications. Keep Cloudflare bindings and deployment code in the adapter. When upstream adopts an equivalent fix, remove the corresponding fork patch on the next upgrade.
 
 ## Upgrade Laravel
 

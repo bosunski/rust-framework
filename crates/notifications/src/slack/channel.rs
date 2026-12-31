@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use super::Message;
 use crate::http::client::{self, Client};
-use crate::queue::delivery::Refused;
+use crate::queue::Refused;
 use crate::{Error, Result};
 
 pub(super) static CLIENT: LazyLock<Client> = LazyLock::new(Client::for_provider);
@@ -60,14 +60,11 @@ impl Route {
     ///
     /// A webhook needs no token, so this method leaves a webhook route unchanged.
     #[must_use]
-    pub fn token(self, token: impl Into<String>) -> Self {
-        match self.0 {
-            Destination::Channel { channel, .. } => Self(Destination::Channel {
-                channel,
-                token: Some(token.into()),
-            }),
-            webhook @ Destination::Webhook { .. } => Self(webhook),
+    pub fn token(mut self, token: impl Into<String>) -> Self {
+        if let Destination::Channel { token: current, .. } = &mut self.0 {
+            *current = Some(token.into());
         }
+        self
     }
 }
 
@@ -110,7 +107,7 @@ pub(crate) async fn send(route: Route, message: Message) -> Result<()> {
 
 async fn post_message(channel: String, token: Option<String>, message: &Message) -> Result<()> {
     let config = crate::config();
-    let token = token.or_else(|| config.slack.bot_token.clone()).ok_or_else(|| {
+    let token = token.as_ref().or(config.slack.bot_token.as_ref()).ok_or_else(|| {
         crate::error::fail("the Slack route has no bot token; set `SLACK_BOT_TOKEN` or give the route a token")
     })?;
     let mut body = message.to_json();
@@ -140,7 +137,10 @@ async fn post_message(channel: String, token: Option<String>, message: &Message)
         Some(error) if transient(&error) => {
             Err(crate::error::fail(format!("Slack couldn't post the message: {error}")))
         }
-        Some(error) => Err(Error::new(500, Refused(format!("Slack refused the message: {error}")))),
+        Some(error) => Err(Error::new(
+            500,
+            Refused::new(format!("Slack refused the message: {error}")),
+        )),
     }
 }
 
@@ -165,7 +165,7 @@ async fn post_webhook(url: &str, message: &Message) -> Result<()> {
         response.text()
     );
     Err(if crate::http::client::is_permanent_status(status) {
-        Error::new(500, Refused(reason))
+        Error::new(500, Refused::new(reason))
     } else {
         crate::error::fail(reason)
     })

@@ -5,7 +5,10 @@ use futures_util::TryStreamExt;
 use laravel::Application;
 use laravel::config::Env;
 use laravel::config::database::{ConnectionConfig, Database};
-use laravel::db::{self, AssertSqlSafe, Builder, Connection, DatabaseManager, Direction, Driver, Value, col, values};
+use laravel::db::{
+    self, AssertSqlSafe, Builder, Condition, Connection, DatabaseManager, Direction, Driver, IntoExpr, Value, col,
+    values,
+};
 use laravel::numeric::Decimal;
 use serde_json::json;
 
@@ -234,6 +237,22 @@ fn conditions_group_with_sql_precedence() {
         &users().filter(db::any([Some(a()), None, Some(c())])),
         r#"select * from `users` where `a` = ? or `c` = ?"#,
         &[value(1), value(3)],
+    );
+    assert_sql(
+        &users()
+            .filter(a())
+            .filter(db::any_present([None, None::<db::Condition>])),
+        r#"select * from `users` where `a` = ?"#,
+        &[value(1)],
+    );
+    assert_sql(
+        &users().filter(a()).filter(db::any_present([
+            col("b").eq_if_some(Some(0)),
+            col("c").eq_if_some(None::<i32>),
+            col("d").eq_if_some(Some(false)),
+        ])),
+        r#"select * from `users` where `a` = ? and (`b` = ? or `d` = ?)"#,
+        &[value(1), value(0), value(false)],
     );
     assert_sql(
         &users()
@@ -468,6 +487,32 @@ fn offsets_without_limits_and_pages_compile_for_sqlite() {
     );
 }
 
+#[test]
+fn limits_and_offsets_can_be_removed() {
+    let page = || sqlite().table("users").order_by("id").for_page(3, 15);
+
+    assert_sql(
+        &page().without_limit(),
+        r#"select * from `users` order by `id` asc limit -1 offset 30"#,
+        &[],
+    );
+    assert_sql(
+        &page().without_offset(),
+        r#"select * from `users` order by `id` asc limit 15"#,
+        &[],
+    );
+    assert_sql(
+        &page().without_limit().without_offset(),
+        r#"select * from `users` order by `id` asc"#,
+        &[],
+    );
+    assert_sql(
+        &page().without_limit().limit(5),
+        r#"select * from `users` order by `id` asc limit 5 offset 30"#,
+        &[],
+    );
+}
+
 #[cfg(all(feature = "database-postgres", feature = "database-mysql"))]
 #[test]
 fn offsets_without_limits_follow_each_dialect() {
@@ -539,6 +584,29 @@ fn locks_follow_each_dialect_and_sqlite_omits_them() {
     assert_sql(
         &accounts(mariadb()).shared_lock().skip_locked(),
         "select * from `accounts` where `id` = ? lock in share mode skip locked",
+        &[value(1_i64)],
+    );
+    assert_sql(
+        &accounts(postgres())
+            .lock_for_no_key_update()
+            .lock_only(["accounts"])
+            .no_wait(),
+        r#"select * from "accounts" where "id" = $1 for no key update of "accounts" nowait"#,
+        &[value(1_i64)],
+    );
+    assert_sql(
+        &accounts(mysql()).lock_for_no_key_update(),
+        "select * from `accounts` where `id` = ? for update",
+        &[value(1_i64)],
+    );
+    assert_sql(
+        &accounts(mysql()).shared_lock().lock_only(["accounts", "users"]),
+        "select * from `accounts` where `id` = ? for share of `accounts`, `users`",
+        &[value(1_i64)],
+    );
+    assert_sql(
+        &accounts(mariadb()).shared_lock().lock_only(["accounts"]),
+        "select * from `accounts` where `id` = ? lock in share mode",
         &[value(1_i64)],
     );
     assert_error(
@@ -690,7 +758,7 @@ fn vector_distances_follow_each_dialect() {
     let nearest = |connection: Connection| {
         connection
             .table("documents")
-            .order_by(col("embedding").cosine_distance(&[1.0, 0.0]).desc())
+            .order_by(col("embedding").cosine_distance([1.0, 0.0]).desc())
     };
     assert_sql(
         &nearest(mariadb()),
@@ -700,7 +768,7 @@ fn vector_distances_follow_each_dialect() {
     assert_sql(
         &mariadb()
             .table("documents")
-            .filter(col("embedding").eq(db::vector(&[1.0, 0.0]))),
+            .filter(col("embedding").eq(db::vector([1.0, 0.0]))),
         "select * from `documents` where `embedding` = vec_fromtext(?)",
         &[text("[1,0]")],
     );
@@ -714,7 +782,7 @@ fn vector_distances_follow_each_dialect() {
         assert_error(
             &connection
                 .table("documents")
-                .filter(col("embedding").eq(db::vector(&[1.0, 0.0]))),
+                .filter(col("embedding").eq(db::vector([1.0, 0.0]))),
             "vectors run only on PostgreSQL with pgvector and on MariaDB 11.7 or later",
         );
     }
@@ -777,7 +845,122 @@ async fn mariadb_upserts_read_the_new_values_with_values() {
 
     assert_eq!(
         written_sql(&mariadb(), upsert).await,
-        ["insert into `users` (`email`, `name`) values (?, ?) on duplicate key update `name` = values(`name`)"]
+        [
+            "insert into `users` (`email`, `name`) values (?, ?) on duplicate key update \
+             `name` = case when `users`.`email` = values(`email`) \
+             or exp(1000 + length('duplicate entry outside the unique columns of the upsert')) \
+             then values(`name`) end"
+        ]
+    );
+}
+
+/// A JSON path write starts a column that holds NULL from an empty document, because each
+/// database's JSON functions return NULL for a NULL document.
+#[tokio::test]
+async fn json_path_writes_start_a_null_column_from_an_empty_document() {
+    let update = async |connection: &Connection| {
+        connection
+            .table("users")
+            .update(values! { "options->theme": "dark", "options->size": 5 })
+            .await
+    };
+    let index = async |connection: &Connection| connection.table("users").update(values! { "tags->[0]": "a" }).await;
+
+    assert_eq!(
+        written_sql(&sqlite(), update).await,
+        [
+            "update `users` set `options` = json_set(json_set(coalesce(nullif(`options` -> '$', 'null'), '{}'), '$.\"theme\"', json(?)), '$.\"size\"', json(?))"
+        ]
+    );
+    assert_eq!(
+        written_sql(&sqlite(), index).await,
+        ["update `users` set `tags` = json_set(coalesce(nullif(`tags` -> '$', 'null'), '[]'), '$[0]', json(?))"]
+    );
+    #[cfg(feature = "database-postgres")]
+    {
+        assert_eq!(
+            written_sql(&postgres(), update).await,
+            [
+                r#"update "users" set "options" = jsonb_set(jsonb_set(coalesce(nullif("options"::jsonb #> '{}', 'null'::jsonb), '{}'::jsonb), '{"theme"}', $1), '{"size"}', $2)"#
+            ]
+        );
+        assert_eq!(
+            written_sql(&postgres(), index).await,
+            [
+                r#"update "users" set "tags" = jsonb_set(coalesce(nullif("tags"::jsonb #> '{}', 'null'::jsonb), '[]'::jsonb), '{0}', $1)"#
+            ]
+        );
+    }
+    #[cfg(feature = "database-mysql")]
+    for connection in [mysql, mariadb] {
+        assert_eq!(
+            written_sql(&connection(), update).await,
+            [
+                "update `users` set `options` = json_set(json_set(case when json_type(json_extract(`options`, '$')) <> json_type('null') then json_extract(`options`, '$') else json_extract('{}', '$') end, '$.\"theme\"', json_extract(?, '$')), '$.\"size\"', json_extract(?, '$'))"
+            ]
+        );
+        assert_eq!(
+            written_sql(&connection(), index).await,
+            [
+                "update `users` set `tags` = json_set(case when json_type(json_extract(`tags`, '$')) <> json_type('null') then json_extract(`tags`, '$') else json_extract('[]', '$') end, '$[0]', json_extract(?, '$'))"
+            ]
+        );
+    }
+}
+
+#[test]
+fn raw_fragments_capture_expressions() {
+    fn matches(column: impl IntoExpr, pattern: impl IntoExpr) -> Condition {
+        let (column, pattern) = (column.into_expr(), pattern.into_expr());
+        db::raw!("{column} regexp {pattern}").into()
+    }
+
+    let connection = sqlite();
+    let users = || connection.table("users");
+
+    assert_sql(
+        &users().filter(matches(col("users.email"), "^t")),
+        "select * from `users` where `users`.`email` regexp ?",
+        &[text("^t")],
+    );
+
+    // Only an expression that an operator beside it could split is parenthesized...
+    let (total, half) = (col("total") + 1, db::raw!("price / 2"));
+    let (active, newest) = (col("active").eq(true), users().select([db::raw!("max(id)")]));
+    let names = [col("first"), col("last")];
+    assert_sql(
+        &users().filter(db::raw!(
+            "{total} * 2 > {half} and not {active} and id < {newest} and concat({...names}) <> ''"
+        )),
+        "select * from `users` where (`total` + ?) * 2 > (price / 2) and not (`active` = ?) and id < (select max(id) from `users`) and concat(`first`, `last`) <> ''",
+        &[value(1), value(true)],
+    );
+}
+
+macro_rules! filter_with {
+    ($sql:literal) => {
+        sqlite().table("users").filter(db::raw!($sql))
+    };
+}
+
+#[test]
+fn raw_fragments_bind_captures_in_sql_that_another_macro_passes() {
+    let minimum = 5;
+
+    assert_sql(
+        &filter_with!("votes > {minimum} and tag <> '{{}}'"),
+        "select * from `users` where votes > ? and tag <> '{}'",
+        &[value(5)],
+    );
+}
+
+#[tokio::test]
+async fn values_name_raw_identifier_columns_without_the_prefix() {
+    let insert = async |connection: &Connection| connection.table("posts").insert(values! { r#type: "draft" }).await;
+
+    assert_eq!(
+        written_sql(&sqlite(), insert).await,
+        ["insert into `posts` (`type`) values (?)"]
     );
 }
 
@@ -1092,6 +1275,20 @@ async fn writes_and_retrieval() -> laravel::Result<()> {
         })
     );
     assert_eq!(users().find::<User>(99).await?, None);
+    assert_eq!(users().find_or_fail::<User>(taylor).await?.name, "Taylor");
+    let inactive = users().filter(col("active").eq(false));
+    assert_eq!(inactive.first_or_fail::<User>().await?.name, "James");
+    for missing in [
+        inactive.find_or_fail::<User>(taylor).await.unwrap_err(),
+        users()
+            .filter(col("id").eq(99))
+            .first_or_fail::<User>()
+            .await
+            .unwrap_err(),
+    ] {
+        assert_eq!(missing.status().as_u16(), 404);
+        assert!(missing.is::<db::RecordNotFound>());
+    }
     let first: Option<User> = users().order_by(col("votes").desc()).first().await?;
     assert_eq!(first.map(|user| user.name), Some("Taylor".into()));
     let james: User = users().filter(col("name").eq("James")).sole().await?;
@@ -1424,6 +1621,20 @@ async fn json_paths() -> laravel::Result<()> {
     assert_eq!(users().filter(col("options->size").is_in([3, 4])).count().await?, 1);
     assert_eq!(json_user.value::<String>("options->tags[0]").await?, Some("a".into()));
 
+    let other = json!({ "theme": "dark" });
+    for (condition, matches) in [
+        (col("options").eq(&options), 1),
+        (col("options").ne(&options), 0),
+        (col("options").is_in([&other, &options]), 1),
+        (col("options").is_not_in([&other, &options]), 0),
+    ] {
+        assert_eq!(
+            json_user.clone().filter(condition.clone()).count().await?,
+            matches,
+            "{condition:?}"
+        );
+    }
+
     json_user
         .update(values! {
             "options->theme": "dark",
@@ -1450,7 +1661,102 @@ async fn json_paths() -> laravel::Result<()> {
             .to_string()
             .contains("JSON path key")
     );
+    let price: Decimal = "1.50".parse()?;
+    json_user.update(values! { "options->price": price }).await?;
+    let options = json_user
+        .value::<String>("options")
+        .await?
+        .unwrap_or_default()
+        .replace(' ', "");
+    assert!(options.contains(r#""price":1.50"#), "{options}");
+    let seen_at: laravel::time::Timestamp = "2026-12-14T10:00:00Z".parse()?;
+    let born_on: laravel::time::civil::Date = "1990-05-17".parse()?;
+    json_user
+        .update(values! { "options->seen_at": seen_at, "options->born_on": born_on, "options->bytes": vec![1u8, 2, 3] })
+        .await?;
+    let options = json_user
+        .value::<String>("options")
+        .await?
+        .unwrap_or_default()
+        .replace(' ', "");
+    assert!(options.contains(r#""seen_at":"2026-12-14T10:00:00Z""#), "{options}");
+    assert!(options.contains(r#""born_on":"1990-05-17""#), "{options}");
+    assert!(options.contains(r#""bytes":[1,2,3]"#), "{options}");
     json_user.delete().await?;
+
+    // A column that holds NULL starts from an empty document...
+    users()
+        .insert([
+            values! { name: "Null", email: "null@example.com", options: None::<serde_json::Value> },
+            values! { name: "Empty", email: "empty@example.com", options: json!({}) },
+        ])
+        .await?;
+    let unset = users().filter(col("email").is_in(["null@example.com", "empty@example.com"]));
+    let written = unset
+        .update(values! { "options->theme": "dark", "options->size": 5 })
+        .await?;
+    assert_eq!(written, 2);
+    assert_eq!(
+        unset
+            .clone()
+            .order_by("email")
+            .pluck::<String>("options->theme")
+            .await?,
+        ["dark", "dark"]
+    );
+    assert_eq!(unset.clone().filter(col("options->size").eq(5)).count().await?, 2);
+    unset.delete().await?;
+
+    // Parents that are missing or hold null are created...
+    for (options, values, expected) in [
+        (
+            json!({ "theme": "dark", "mail": null }),
+            values! { "options->mail->digest": true },
+            json!({ "theme": "dark", "mail": { "digest": true } }),
+        ),
+        (
+            json!(null),
+            values! { "options->theme": "dark" },
+            json!({ "theme": "dark" }),
+        ),
+        (json!(null), values! { "options->[0]": "a" }, json!(["a"])),
+        (
+            json!({ "tags": null }),
+            values! { "options->tags[0]": "a" },
+            json!({ "tags": ["a"] }),
+        ),
+        (json!({}), values! { "options->tags[0]": "a" }, json!({ "tags": ["a"] })),
+        (
+            json!({ "items": [{ "sku": "a" }] }),
+            values! { "options->items[1]->qty": 2 },
+            json!({ "items": [{ "sku": "a" }, { "qty": 2 }] }),
+        ),
+        (
+            json!({ "mail": { "push": true }, "items": [{ "sku": "a" }] }),
+            values! { "options->mail->digest": true, "options->items[0]->meta->note": "x", "options->mail->from": "Taylor" },
+            json!({
+                "mail": { "push": true, "digest": true, "from": "Taylor" },
+                "items": [{ "sku": "a", "meta": { "note": "x" } }],
+            }),
+        ),
+        (
+            json!({ "mail": null }),
+            values! { "options->mail": json!({ "push": true }), "options->mail->digest": true },
+            json!({ "mail": { "push": true, "digest": true } }),
+        ),
+    ] {
+        users()
+            .insert(values! { name: "Parents", email: "parents@example.com", options: &options })
+            .await?;
+        let user = users().filter(col("email").eq("parents@example.com"));
+        assert_eq!(user.clone().update(values).await?, 1, "{options}");
+        assert_eq!(
+            user.value::<serde_json::Value>("options").await?,
+            Some(expected),
+            "{options}"
+        );
+        user.delete().await?;
+    }
 
     Ok(())
 }
@@ -1458,7 +1764,7 @@ async fn json_paths() -> laravel::Result<()> {
 async fn json_checks() -> laravel::Result<()> {
     db::table("qb_users")
         .insert([
-            values! { name: "Ada", email: "ada@json.test", options: json!({ "languages": ["en", "de"], "theme": null }) },
+            values! { name: "Ada", email: "ada@json.test", options: json!({ "languages": ["en", "de"], "theme": null, "size": null }) },
             values! { name: "Bo", email: "bo@json.test", options: json!({ "languages": ["fr"], "size": 2 }) },
             values! { name: "Cy", email: "cy@json.test", options: json!({ "languages": [], "theme": "dark" }) },
             values! { name: "Di", email: "di@json.test", options: json!({ "theme": "light" }) },
@@ -1513,6 +1819,14 @@ async fn json_checks() -> laravel::Result<()> {
     assert_eq!(names(col("options->theme").is_null()).await?, ["Ada", "Bo"]);
     assert_eq!(names(col("options->theme").eq(None::<&str>)).await?, ["Ada", "Bo"]);
     assert_eq!(names(!col("options->theme").is_null()).await?, ["Cy", "Di"]);
+    assert_eq!(
+        users().pluck::<Option<String>>("options->theme").await?,
+        [None, None, Some("dark".to_owned()), Some("light".to_owned())]
+    );
+    assert_eq!(names(col("options->theme").ne("dark")).await?, ["Di"]);
+    assert_eq!(names(col("options->size").ne(3)).await?, ["Bo"]);
+    assert_eq!(names(col("options->size").lt(3)).await?, ["Bo"]);
+    assert_eq!(names(col("options->size").is_not_in([3])).await?, ["Bo"]);
     assert_eq!(names(col("options->theme").like("DARK")).await?, ["Cy"]);
     assert_eq!(
         names(col("options->theme").like_case_sensitive("DARK")).await?,
@@ -1801,6 +2115,18 @@ async fn chunks_and_cursors() -> laravel::Result<()> {
     );
     assert_eq!(not_a_column.location().map(|location| location.file()), Some(file!()));
 
+    let error = db::table("qb_events")
+        .select(["due_on"])
+        .filter(col("name").eq("unscheduled"))
+        .chunk_by_id::<Option<laravel::time::civil::Date>>(1, "due_on")
+        .try_next()
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "`chunk_by_id` found NULL in `due_on`; use a non-null key column"
+    );
+
     Ok(())
 }
 
@@ -2000,11 +2326,104 @@ async fn query_builder_runs_on_postgres() -> laravel::Result<()> {
     execution_contract(definition(std::env::var("LARAVEL_TEST_POSTGRES_URL")?)).await
 }
 
+#[cfg(feature = "database-postgres")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
+async fn json_contains_uses_gin_index_on_postgres() -> laravel::Result<()> {
+    let app = app(definition(std::env::var("LARAVEL_TEST_POSTGRES_URL")?));
+
+    app.scope(async || {
+        let conn = db::default_connection()?;
+        conn.query("CREATE TEMPORARY TABLE qb_json_gin (id SERIAL PRIMARY KEY, options JSONB)")
+            .statement()
+            .await?;
+        conn.query("CREATE INDEX qb_json_gin_options_idx ON qb_json_gin USING gin (options)")
+            .statement()
+            .await?;
+        db::table("qb_json_gin")
+            .insert([
+                values! { options: json!({ "theme": "dark" }) },
+                values! { options: json!({ "theme": "light" }) },
+                values! { options: None::<serde_json::Value> },
+            ])
+            .await?;
+
+        let query = db::table("qb_json_gin").filter(col("options").json_contains(json!({ "theme": "dark" })));
+        let compiled = query.to_sql()?;
+        let plan = db::transaction(async |_| {
+            let tx = db::default_connection()?;
+            tx.query("SET LOCAL enable_seqscan = off").statement().await?;
+            let mut explain = tx.query(db::AssertSqlSafe(format!("EXPLAIN {}", compiled.text())));
+            for binding in compiled.bindings() {
+                explain = explain.bind(binding.clone());
+            }
+            let rows = explain.select_as::<(String,)>().await?;
+            Ok(rows.into_iter().map(|(line,)| line).collect::<Vec<_>>().join("\n"))
+        })
+        .await?;
+
+        assert!(
+            plan.contains("qb_json_gin_options_idx"),
+            "expected GIN index scan in plan:\n{plan}"
+        );
+        assert_eq!(query.count().await?, 1);
+        assert_eq!(
+            db::table("qb_json_gin")
+                .filter(!col("options").json_contains(json!({ "theme": "dark" })))
+                .count()
+                .await?,
+            2
+        );
+
+        Ok(())
+    })
+    .await
+}
+
 #[cfg(feature = "database-mysql")]
 #[tokio::test]
 #[ignore = "requires LARAVEL_TEST_MYSQL_URL pointing to a disposable MySQL or MariaDB database"]
 async fn query_builder_runs_on_mysql() -> laravel::Result<()> {
     execution_contract(definition(crate::support::mysql_or_mariadb_url().await?)).await
+}
+
+#[cfg(feature = "database-mysql")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_MARIADB_URL pointing to a disposable MariaDB 10.7 or later database"]
+async fn whole_json_columns_compare_as_json_on_mariadb() -> laravel::Result<()> {
+    let app = app(definition(std::env::var("LARAVEL_TEST_MARIADB_URL")?));
+
+    app.scope(async || {
+        db::default_connection()?
+            .query("CREATE TEMPORARY TABLE qb_settings (id BIGINT AUTO_INCREMENT PRIMARY KEY, options JSON)")
+            .statement()
+            .await?;
+        let settings = || db::table("qb_settings");
+        settings()
+            .insert(values! { options: json!({ "theme": "dark", "size": 3 }) })
+            .await?;
+        settings().update(values! { "options->theme": "light" }).await?;
+
+        let options = json!({ "size": 3, "theme": "light" });
+        let other = json!({ "size": 3, "theme": "Light" });
+        for (condition, matches) in [
+            (col("options").eq(&options), 1),
+            (col("options").eq(&other), 0),
+            (col("options").ne(&options), 0),
+            (col("options").is_distinct_from(&options), 0),
+            (col("options").is_in([&other, &options]), 1),
+            (col("options").is_not_in([&other, &options]), 0),
+        ] {
+            assert_eq!(
+                settings().filter(condition.clone()).count().await?,
+                matches,
+                "{condition:?}"
+            );
+        }
+
+        Ok(())
+    })
+    .await
 }
 
 #[cfg(feature = "database-mysql")]
@@ -2042,6 +2461,17 @@ async fn json_null_checks_work_with_a_binary_mysql_connection_collation() -> lar
     let null = || col("options->theme").is_null();
     assert_eq!(rows().filter(null()).pluck::<i64>("id").await?, [1, 2, 4]);
     assert_eq!(rows().filter(!null()).pluck::<i64>("id").await?, [3]);
+    assert_eq!(
+        rows().pluck::<Option<String>>("options->theme").await?,
+        [None, None, Some("null".to_owned()), None]
+    );
+    assert_eq!(
+        rows()
+            .filter(col("options->theme").eq("null"))
+            .pluck::<i64>("id")
+            .await?,
+        [3]
+    );
 
     Ok(())
 }
@@ -2126,12 +2556,12 @@ async fn vectors_run_on_mariadb() -> laravel::Result<()> {
         let documents = || db::table("qb_documents");
         documents()
             .insert([
-                values! { title: "same", embedding: db::vector(&[1.0, 0.0, 0.0]) },
-                values! { title: "close", embedding: db::vector(&[1.0, 1.0, 0.0]) },
-                values! { title: "opposite", embedding: db::vector(&[-1.0, 0.0, 0.0]) },
+                values! { title: "same", embedding: db::vector([1.0, 0.0, 0.0]) },
+                values! { title: "close", embedding: db::vector([1.0, 1.0, 0.0]) },
+                values! { title: "opposite", embedding: db::vector([-1.0, 0.0, 0.0]) },
             ])
             .await?;
-        let similar = documents().similar_to("embedding", &[1.0, 0.0, 0.0], 0.5).pluck::<String>("title").await?;
+        let similar = documents().similar_to("embedding", [1.0, 0.0, 0.0], 0.5).pluck::<String>("title").await?;
         assert_eq!(similar, ["same", "close"]);
 
         let close: Option<db::Vector> = documents().filter(col("title").eq("close")).value("embedding").await?;
@@ -2189,11 +2619,11 @@ async fn vectors_run_on_postgres_with_pgvector() -> laravel::Result<()> {
         let documents = || db::table("qb_documents");
         documents()
             .insert([
-                values! { title: "same", embedding: db::vector(&[1.0, 0.0, 0.0]) },
-                values! { title: "close", embedding: db::vector(&[1.0, 1.0, 0.0]) },
-                values! { title: "unrelated", embedding: db::vector(&[0.0, 0.0, 1.0]) },
-                values! { title: "opposite", embedding: db::vector(&[-1.0, 0.0, 0.0]) },
-                values! { title: "unembedded", embedding: db::vector(&[0.0, 1.0, 0.0]) },
+                values! { title: "same", embedding: db::vector([1.0, 0.0, 0.0]) },
+                values! { title: "close", embedding: db::vector([1.0, 1.0, 0.0]) },
+                values! { title: "unrelated", embedding: db::vector([0.0, 0.0, 1.0]) },
+                values! { title: "opposite", embedding: db::vector([-1.0, 0.0, 0.0]) },
+                values! { title: "unembedded", embedding: db::vector([0.0, 1.0, 0.0]) },
             ])
             .await?;
         let missing: Option<&[f32]> = None;
@@ -2203,17 +2633,17 @@ async fn vectors_run_on_postgres_with_pgvector() -> laravel::Result<()> {
             .await?;
         let query = [1.0_f32, 0.0, 0.0];
         let nearest = documents()
-            .order_by(col("embedding").cosine_distance(&query))
+            .order_by(col("embedding").cosine_distance(query))
             .pluck::<String>("title")
             .await?;
         assert_eq!(nearest, ["same", "close", "unrelated", "opposite", "unembedded"]);
         let farthest = documents()
-            .order_by(col("embedding").cosine_distance(&query).desc())
+            .order_by(col("embedding").cosine_distance(query).desc())
             .pluck::<String>("title")
             .await?;
         assert_eq!(farthest, ["opposite", "unrelated", "close", "same", "unembedded"]);
 
-        let similar = documents().similar_to("embedding", &query, 0.5).pluck::<String>("title").await?;
+        let similar = documents().similar_to("embedding", query, 0.5).pluck::<String>("title").await?;
         assert_eq!(similar, ["same", "close"]);
 
         let close: Option<db::Vector> = documents().filter(col("title").eq("close")).value("embedding").await?;
@@ -2255,7 +2685,7 @@ async fn vectors_run_on_postgres_with_pgvector() -> laravel::Result<()> {
         assert_eq!(near.as_deref(), Some("unrelated,raw"));
         documents().filter(col("title").eq("raw")).delete().await?;
 
-        let distance = col("embedding").cosine_distance(&query);
+        let distance = col("embedding").cosine_distance(query);
         let ranked: Vec<(String, f64)> = documents()
             .select(("title", distance.clone().alias("distance")))
             .filter(!col("embedding").is_null())
@@ -2328,6 +2758,24 @@ async fn expr_starts_with_ends_with_and_contains_escape_wildcards() -> laravel::
         .await?;
     assert_eq!(contains, vec!["100% pure_rust"]);
 
+    let search = Some(String::from("% pure_"));
+    let posts = conn.table("posts");
+    assert_eq!(
+        posts
+            .clone()
+            .filter(col("title").contains_if_some(&search))
+            .count()
+            .await?,
+        1
+    );
+    assert_eq!(
+        posts
+            .filter(col("title").contains_if_some(None::<String>))
+            .count()
+            .await?,
+        3
+    );
+
     Ok(())
 }
 
@@ -2389,13 +2837,13 @@ fn new_conditions_group_safely_in_nested_logical_expressions_across_dialects() {
         &build(postgres()),
         concat!(
             r#"select * from "users" where "tenant_id" = $1 and ("#,
-            r#"coalesce(("roles")::jsonb @> $2, false) "#,
+            r#"(("roles")::jsonb @> $2 and ("roles") is not null) "#,
             r#"or "preferences"->'notifications'->>'email' is null "#,
             r#"or "team_id" is distinct from $3 "#,
             r#"or "name"::text ilike $4 "#,
             r#"or ("preferences"->>'theme')::text ilike $5) "#,
             r#"and not ("name"::text ilike $6 "#,
-            r#"or coalesce(("roles")::jsonb @> $7, false)) "#,
+            r#"or (("roles")::jsonb @> $7 and ("roles") is not null)) "#,
             r#"and ((extract(year from "created_at")::integer = $8 "#,
             r#"and extract(month from "created_at")::integer >= $9) "#,
             r#"or ("team_id" is not distinct from $10 and "preferences"->'languages'->>0 = $11))"#,
@@ -2421,16 +2869,18 @@ fn new_conditions_group_safely_in_nested_logical_expressions_across_dialects() {
             &build(conn),
             concat!(
                 "select * from `users` where `tenant_id` = ? and (",
-                "coalesce(json_contains(`roles`, ?), 0) ",
-                "or (json_extract(`preferences`, '$.\"notifications\".\"email\"') is null ",
-                "or json_type(json_extract(`preferences`, '$.\"notifications\".\"email\"')) = json_type('null')) ",
+                "(json_contains(`roles`, ?) and `roles` is not null) ",
+                "or case when json_type(json_extract(`preferences`, '$.\"notifications\".\"email\"')) <> json_type('null') ",
+                "then json_unquote(json_extract(`preferences`, '$.\"notifications\".\"email\"')) end is null ",
                 "or not (`team_id` <=> ?) ",
                 "or `name` like ? ",
-                "or json_unquote(json_extract(`preferences`, '$.\"theme\"')) collate utf8mb4_unicode_ci like ?) ",
+                "or case when json_type(json_extract(`preferences`, '$.\"theme\"')) <> json_type('null') ",
+                "then json_unquote(json_extract(`preferences`, '$.\"theme\"')) end collate utf8mb4_unicode_ci like ?) ",
                 "and not (`name` like ? ",
-                "or coalesce(json_contains(`roles`, ?), 0)) ",
+                "or (json_contains(`roles`, ?) and `roles` is not null)) ",
                 "and ((year(`created_at`) = ? and month(`created_at`) >= ?) ",
-                "or (`team_id` <=> ? and json_unquote(json_extract(`preferences`, '$.\"languages\"[0]')) = ?))",
+                "or (`team_id` <=> ? and case when json_type(json_extract(`preferences`, '$.\"languages\"[0]')) <> json_type('null') ",
+                "then json_unquote(json_extract(`preferences`, '$.\"languages\"[0]')) end = ?))",
             ),
             &[
                 value(1_i64),
@@ -2476,7 +2926,7 @@ fn reversed_filter_order_and_negations_preserve_parentheses_across_dialects() {
         &build(postgres()),
         concat!(
             r#"select * from "users" where ("name"::text not ilike $1 "#,
-            r#"or not (coalesce(("roles")::jsonb @> $2, false))) "#,
+            r#"or not (("roles")::jsonb @> $2 and ("roles") is not null)) "#,
             r#"and "tenant_id" = $3 "#,
             r#"and ("preferences"->'notifications'->>'email' is not null "#,
             r#"or "team_id" is null)"#,
@@ -2489,10 +2939,10 @@ fn reversed_filter_order_and_negations_preserve_parentheses_across_dialects() {
         &build(mysql()),
         concat!(
             "select * from `users` where (`name` not like ? ",
-            "or not (coalesce(json_contains(`roles`, ?), 0))) ",
+            "or not (json_contains(`roles`, ?) and `roles` is not null)) ",
             "and `tenant_id` = ? ",
-            "and ((json_extract(`preferences`, '$.\"notifications\".\"email\"') is not null ",
-            "and json_type(json_extract(`preferences`, '$.\"notifications\".\"email\"')) <> json_type('null')) ",
+            "and (case when json_type(json_extract(`preferences`, '$.\"notifications\".\"email\"')) <> json_type('null') ",
+            "then json_unquote(json_extract(`preferences`, '$.\"notifications\".\"email\"')) end is not null ",
             "or `team_id` is null)",
         ),
         &[text("bot\\_%"), text(r#"["guest","anon"]"#), value(1_i64)],
@@ -2503,7 +2953,7 @@ fn reversed_filter_order_and_negations_preserve_parentheses_across_dialects() {
         &postgres()
             .table("documents")
             .filter(col("tenant_id").eq(1_i64))
-            .filter(col("embedding").cosine_distance(&[0.1, 0.2]).le(0.3_f64) | col("title").contains("urgent")),
+            .filter(col("embedding").cosine_distance([0.1, 0.2]).le(0.3_f64) | col("title").contains("urgent")),
         concat!(
             r#"select * from "documents" where "tenant_id" = $1 "#,
             r#"and (("embedding" <=> $2::vector) <= $3 or "title"::text ilike $4)"#,
@@ -2516,7 +2966,7 @@ fn reversed_filter_order_and_negations_preserve_parentheses_across_dialects() {
         &mariadb()
             .table("documents")
             .filter(col("tenant_id").eq(1_i64))
-            .filter(col("embedding").cosine_distance(&[0.1, 0.2]).le(0.3_f64) | col("title").contains("urgent")),
+            .filter(col("embedding").cosine_distance([0.1, 0.2]).le(0.3_f64) | col("title").contains("urgent")),
         concat!(
             "select * from `documents` where `tenant_id` = ? ",
             "and (vec_distance_cosine(`embedding`, vec_fromtext(?)) <= ? or `title` like ?)",

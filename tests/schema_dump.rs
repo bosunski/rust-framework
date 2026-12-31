@@ -75,12 +75,13 @@ async fn schema_dump_writes_the_sqlite_schema_with_the_migrations_rows() -> lara
     let root = TempDir::new("schema-dump-sqlite");
     let app = application(&root, &sqlite(&root), users(), None);
     app.command("migrate").await.assert_successful();
-    app.resolve::<DatabaseManager>()
-        .await
-        .default_connection()?
-        .query("CREATE VIRTUAL TABLE users_search USING fts5(email)")
-        .statement()
-        .await?;
+    let connection = app.resolve::<DatabaseManager>().await.default_connection()?;
+    for statement in [
+        "CREATE VIRTUAL TABLE users_search USING fts5(email)",
+        "CREATE INDEX users_id_email_index ON users (id, email) -- for exports",
+    ] {
+        connection.query(statement).statement().await?;
+    }
 
     app.command("schema:dump")
         .await
@@ -114,6 +115,13 @@ async fn schema_dump_writes_the_sqlite_schema_with_the_migrations_rows() -> lara
     let dump = std::fs::read_to_string(root.join("dumps/schema.sql"))?;
     assert!(dump.contains("CREATE TABLE users"), "{dump}");
     assert!(!dump.contains("INSERT"), "{dump}");
+
+    app.command("migrate:fresh")
+        .await
+        .assert_successful()
+        .assert_error_output_contains("Loading schema dump `database/schema/primary-schema.sql`...");
+    assert!(has_table(&app, "users_search").await?);
+    assert_eq!(recorded(&app).await?, ran(&[(USERS, 1), (INDEX, 1)]));
     Ok(())
 }
 
@@ -146,6 +154,17 @@ async fn prune_deletes_the_migration_files_and_keeps_the_directory() -> laravel:
     left.sort();
     assert_eq!(left, [".gitkeep", "README.md", "nested"]);
     assert!(root.join("database/schema/primary-schema.sql").is_file());
+    Ok(())
+}
+
+#[tokio::test]
+async fn programmatic_migrations_count_only_changes_after_the_dump() -> laravel::Result<()> {
+    let root = TempDir::new("schema-programmatic");
+    let app = application(&root, "sqlite::memory:", audits(), Some(embedded()));
+
+    assert_eq!(app.scope(db::migrate).await?, 1);
+    assert_eq!(app.scope(db::migrate).await?, 0);
+    assert_eq!(recorded(&app).await?, ran(&[(USERS, 1), (INDEX, 1), (AUDITS, 2)]));
     Ok(())
 }
 
@@ -477,6 +496,55 @@ async fn postgres_dumps_and_loads_a_schema() -> laravel::Result<()> {
     )
     .await?;
     postgres_leftovers(&url).await
+}
+
+/// A connection whose password comes from a provider, such as an RDS IAM token, gives
+/// `pg_dump` that password, as the pool gives each new connection.
+#[cfg(feature = "database-postgres")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_POSTGRES_URL and PostgreSQL's client"]
+async fn postgres_dumps_log_in_with_the_provided_password() -> laravel::Result<()> {
+    let url = std::env::var("LARAVEL_TEST_POSTGRES_URL")?;
+    let name = format!("laravel_provided_{}", std::process::id());
+    let admin = DatabaseManager::new(&Default::default(), "/tmp").connect(ConnectionConfig::new(&url))?;
+    for sql in [
+        format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"),
+        format!("DROP ROLE IF EXISTS {name}"),
+        format!("CREATE ROLE {name} LOGIN PASSWORD 'token-{name}'"),
+        format!("CREATE DATABASE {name} OWNER {name}"),
+    ] {
+        admin.query(db::AssertSqlSafe(sql)).unprepared().await?;
+    }
+    admin.close().await;
+
+    let mut signed_in = reqwest::Url::parse(&url)?;
+    signed_in.set_username(&name).unwrap();
+    signed_in.set_password(None).unwrap();
+    signed_in.set_path(&name);
+    let root = TempDir::new("schema-provided-password");
+    let app = Application::configure()
+        .replace_env(Env::from_iter([
+            ("APP_ENV", "testing"),
+            ("APP_BASE_PATH", root.to_str().unwrap()),
+            ("DB_CONNECTION", "postgres"),
+            ("DATABASE_URL", signed_in.as_str()),
+        ]))
+        .with_config(|config, _| {
+            let postgres = config.database.connections.remove("postgres").unwrap();
+            let token = format!("token-laravel_provided_{}", std::process::id());
+            config.database.connections.insert(
+                "postgres".into(),
+                postgres.password_provider(move |_| {
+                    let token = token.clone();
+                    async move { Ok(token) }
+                }),
+            );
+        })
+        .create();
+    app.command("schema:dump --database=postgres").await.assert_successful();
+    let dump = std::fs::read_to_string(root.join("database/schema/postgres-schema.sql"))?;
+    assert!(dump.contains("PostgreSQL database dump"), "{dump}");
+    Ok(())
 }
 
 /// `round_trip` leaves no user-defined object behind, but keeps the extension and its type.

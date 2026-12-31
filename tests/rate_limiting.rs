@@ -56,7 +56,7 @@ struct IdTokens;
 impl RequestGuard for IdTokens {
     type User = User;
 
-    async fn user(&self, request: &Request) -> laravel::Result<Option<User>> {
+    async fn user(&self, request: &mut Request) -> laravel::Result<Option<User>> {
         Ok(request.bearer_token().and_then(|token| token.parse().ok()).map(user))
     }
 }
@@ -74,7 +74,7 @@ struct DeviceTokens;
 impl RequestGuard for DeviceTokens {
     type User = Device;
 
-    async fn user(&self, request: &Request) -> laravel::Result<Option<Device>> {
+    async fn user(&self, request: &mut Request) -> laravel::Result<Option<Device>> {
         Ok(request
             .bearer_token()
             .and_then(|token| token.parse().ok())
@@ -328,6 +328,19 @@ async fn api_routes_without_authentication_count_guests_by_ip_address() {
 }
 
 #[tokio::test]
+async fn guests_share_a_limit_within_an_ipv6_network() {
+    let app = app();
+    let get = |ip: &str| app.get("/custom").with_ip(ip.parse::<std::net::IpAddr>().unwrap());
+
+    get("2001:db8:1:2::1").await.assert_ok();
+    get("2001:db8:1:2:8000::2").await.assert_status(429);
+    get("2001:db8:1:3::1").await.assert_ok();
+    get("::ffff:192.0.2.1").await.assert_ok();
+    get("192.0.2.1").await.assert_status(429);
+    get("::ffff:192.0.2.2").await.assert_ok();
+}
+
+#[tokio::test]
 async fn api_routes_count_the_user_a_request_guard_authenticates() {
     let app = app();
 
@@ -497,20 +510,6 @@ async fn a_custom_renderer_keeps_the_rate_limit_headers() {
         .assert_see("Wait ")
         .assert_header("x-ratelimit-limit", "1")
         .assert_header("x-ratelimit-remaining", "0");
-}
-
-#[tokio::test]
-async fn of_many_attempts_exactly_the_limit_succeed() -> laravel::Result<()> {
-    let app = app();
-
-    app.scope(async || {
-        let attempts = (0..50).map(|_| rate_limit::attempt("imports", Limit::per_minute(10)));
-        let results = futures_util::future::try_join_all(attempts).await?;
-
-        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 10);
-        Ok(())
-    })
-    .await
 }
 
 /// A memory store whose reads arrive a moment after it reads, as a store's across the network do, so

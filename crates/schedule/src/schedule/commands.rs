@@ -288,11 +288,7 @@ struct List {
 impl List {
     async fn handle(self, schedule: Inject<Schedule>, console: &mut Console) -> Result<()> {
         let now = crate::now().timestamp();
-        let locks = schedule
-            .tasks
-            .iter()
-            .any(|task| task.on_one_runner || task.overlap_expiration.is_some());
-        if locks {
+        if schedule.tasks.iter().any(Task::uses_locks) {
             let cache = &crate::config().cache;
             let name = schedule.cache_store.as_deref().unwrap_or(&cache.default);
             if matches!(cache.stores.get(name), Some(StoreConfig::Memory)) {
@@ -303,21 +299,23 @@ impl List {
                 ));
             }
         }
-        let mut locked = Vec::with_capacity(schedule.tasks.len());
+
+        let mut tasks = Vec::with_capacity(schedule.tasks.len());
         for task in &schedule.tasks {
-            locked.push(match task.overlap_lock(schedule.cache_store.as_deref())? {
+            let locked = match task.overlap_lock(schedule.cache_store.as_deref())? {
                 Some(lock) => lock.is_locked().await?,
                 None => false,
-            });
+            };
+            tasks.push((task, locked));
         }
-        let tasks = schedule.tasks.iter().zip(locked);
 
         if self.json {
             let tasks = tasks
+                .into_iter()
                 .map(|(task, has_mutex)| JsonListing::new(task, now, has_mutex))
                 .collect::<Result<Vec<_>>>()?;
             console.line(serde_json::to_string(&tasks)?);
-        } else if schedule.tasks.is_empty() {
+        } else if tasks.is_empty() {
             console.info("No scheduled tasks found.");
         } else {
             let verbose = console.is_verbose();
@@ -334,8 +332,8 @@ impl List {
 
             console.listing(
                 headers,
-                tasks.map(|(task, has_mutex)| {
-                    let label = if has_mutex {
+                tasks.into_iter().map(|(task, locked)| {
+                    let label = if locked {
                         format!("{} [locked]", task.description)
                     } else {
                         task.description.clone()
@@ -389,7 +387,7 @@ impl<'a> JsonListing<'a> {
             expression: task.fields.join(" "),
             command: task.command_line().unwrap_or_else(|| task.description.clone()),
             description: task.name.as_deref(),
-            next_due_date: due_date(&next),
+            next_due_date: next.strftime("%Y-%m-%d %H:%M:%S %:z").to_string(),
             next_due_date_human: from_now(now, &next)?,
             timezone: "UTC",
             has_mutex,
@@ -398,10 +396,6 @@ impl<'a> JsonListing<'a> {
             on_one_server: task.on_one_runner,
         })
     }
-}
-
-fn due_date(time: &ZonedDateTime) -> String {
-    time.strftime("%Y-%m-%d %H:%M:%S %:z").to_string()
 }
 
 fn from_now(now: Timestamp, next: &ZonedDateTime) -> Result<String> {

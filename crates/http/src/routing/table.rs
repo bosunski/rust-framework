@@ -1,7 +1,6 @@
-use std::any::Any;
+use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::convert::Infallible;
-use std::panic::Location;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -12,7 +11,7 @@ use axum::extract::{FromRequestParts, RawPathParams};
 use axum::response::IntoResponse;
 use axum::routing::{MethodFilter, MethodRouter};
 use futures_util::future::BoxFuture;
-use http::{Method, StatusCode};
+use http::Method;
 use indexmap::IndexMap;
 use serde::Serialize;
 use tower::ServiceExt;
@@ -27,7 +26,7 @@ use super::model::__Parameter;
 use super::pattern::{Placeholder, Segment, encode_text};
 use super::router::{ANY, Route, ScopedBindings, Target, method_filter};
 use super::url::{Params, encode_path, encode_segment};
-use crate::context::{Context, Internals};
+use crate::context::{Context, Internals, RouteDetails};
 use crate::error::{Error, Result, abort};
 use crate::head::Head;
 use crate::http::middleware::limits::{self, Limits, RouteLimits};
@@ -46,19 +45,18 @@ pub enum Group {
 pub struct CurrentRoute {
     route: Arc<RouteIdentity>,
     pub(crate) params: Vec<(String, String)>,
+    pub(crate) extractors: Option<Arc<[TypeId]>>,
 }
 
 #[derive(Debug)]
-struct RouteIdentity {
+pub(super) struct RouteIdentity {
     handler: Option<HandlerId>,
-    handler_name: String,
-    uri: Arc<str>,
-    domain: Option<String>,
     group: Option<Group>,
     head: Option<Arc<Head>>,
     scoped_bindings: ScopedBindings,
     fields: Vec<(String, String)>,
-    location: &'static Location<'static>,
+    extractors: Arc<[TypeId]>,
+    details: Arc<RouteDetails>,
 }
 
 impl CurrentRoute {
@@ -67,7 +65,7 @@ impl CurrentRoute {
     /// `redirect 302 Found → /posts`.
     #[must_use]
     pub fn handler(&self) -> &str {
-        &self.route.handler_name
+        &self.route.details.handler
     }
 
     /// Whether the given handler handles the route, as in `route.is(users::show)`.
@@ -82,7 +80,7 @@ impl CurrentRoute {
     /// The URI pattern, such as `/users/{user}`.
     #[must_use]
     pub fn uri(&self) -> &str {
-        &self.route.uri
+        &self.route.details.uri
     }
 
     /// The domain pattern, such as `{account}.example.com`, or `None` for a route on any host.
@@ -100,7 +98,7 @@ impl CurrentRoute {
     /// ```
     #[must_use]
     pub fn domain(&self) -> Option<&str> {
-        self.route.domain.as_deref()
+        self.route.details.domain.as_deref()
     }
 
     /// The value of the parameter `name`, as it appeared in the request. Returns `None` when the
@@ -153,6 +151,11 @@ impl CurrentRoute {
             .iter()
             .find(|(parameter, _)| parameter == name)
             .map(|(_, field)| field.as_str())
+    }
+
+    /// The `TypeId`s of the extractors declared on the route's handler.
+    pub(crate) fn extractors(&self) -> &Arc<[TypeId]> {
+        self.extractors.as_ref().unwrap_or(&self.route.extractors)
     }
 }
 
@@ -644,40 +647,42 @@ fn compile_host<B: BoundaryLayer>(
         .map_err(|error| vec![format!("domain `{}`: {error}", pattern.unwrap_or_default())])?;
 
     let mut problems = Vec::new();
-    let mut routes_by_path: IndexMap<String, Vec<(&Method, usize, &Route)>> = IndexMap::new();
-    let mut route_paths = Vec::new();
-    for (order, route) in &routes.routes {
+    let mut by_method: IndexMap<&Method, IndexMap<String, usize>> = IndexMap::new();
+    for (index, (_, route)) in routes.routes.iter().enumerate() {
         let Some(paths) = check(route, domain.as_ref(), &mut problems) else {
             continue;
         };
-        for path in &paths {
-            let seen = routes_by_path.entry(path.clone()).or_default();
+        for path in paths {
             for method in &route.methods {
-                if let Some((_, _, other)) = seen.iter().find(|(seen, ..)| *seen == method) {
+                if let Some(other) = by_method.entry(method).or_default().insert(path.clone(), index) {
                     problems.push(format!(
                         "`{method} {}` is registered twice: by {} and by {}",
-                        route.uri, other.target, route.target
+                        route.uri, routes.routes[other].1.target, route.target
                     ));
                 }
             }
-            seen.extend(route.methods.iter().map(|method| (method, *order, route)));
         }
-        route_paths.push((route, paths));
     }
 
-    let mut paths = matchit::Router::new();
-    for (path, routes) in routes_by_path {
-        let (_, _, first) = routes[0];
-        let methods = routes
-            .into_iter()
-            .map(|(method, order, _)| (method.clone(), order))
-            .collect();
-        if let Err(error) = paths.insert(path, methods) {
-            problems.push(format!(
-                "`{}` ({}) can't be registered: {error}",
-                first.uri, first.target
-            ));
+    let mut trees = Vec::new();
+    for by_path in by_method.values() {
+        let mut tree = matchit::Router::new();
+        for (path, &index) in by_path {
+            let (order, route) = &routes.routes[index];
+            let api = (route.group == Some(Group::Api)).then(|| identity(route));
+            let matched = super::dispatch::RouteMatch {
+                order: *order,
+                pattern: path.as_str().into(),
+                api,
+            };
+            if let Err(error) = tree.insert(path, matched) {
+                let problem = format!("`{}` ({}) can't be registered: {error}", route.uri, route.target);
+                if !problems.contains(&problem) {
+                    problems.push(problem);
+                }
+            }
         }
+        trees.push(tree);
     }
 
     let mut fallbacks = matchit::Router::new();
@@ -703,70 +708,52 @@ fn compile_host<B: BoundaryLayer>(
         return Err(problems);
     }
 
+    let compiled: Vec<_> = routes
+        .routes
+        .iter()
+        .map(|(_, route)| compile_route(route, middleware, serving))
+        .collect();
+    let methods = by_method
+        .into_iter()
+        .zip(trees)
+        .map(|((method, by_path), paths)| super::dispatch::MethodRoutes {
+            method: method.clone(),
+            paths,
+            router: by_path.into_iter().fold(axum::Router::new(), |router, (path, index)| {
+                router.route(&path, compiled[index].clone())
+            }),
+        })
+        .collect();
+
     Ok(super::dispatch::HostRoutes {
         domain,
-        paths,
+        methods,
         fallbacks,
         root_fallback,
-        router: compile_paths(
-            route_paths,
-            fallback_paths,
-            middleware,
-            serving,
-            public_path,
-            Arc::clone(assets),
-        ),
+        fallback: compile_fallback(fallback_paths, middleware, serving, public_path, Arc::clone(assets)),
     })
 }
 
 /// The middleware of the route's group, without the middleware the route opts out of.
 fn group_middleware(route: &Route, middleware: &MiddlewareConfig) -> MiddlewareGroup {
-    let group = match route.group {
-        Some(Group::Web) => &middleware.web,
-        Some(Group::Api) => &middleware.api,
-        None => return MiddlewareGroup::new(),
+    let mut group = match route.group {
+        Some(Group::Web) => middleware.web.without(&route.excluded),
+        Some(Group::Api) => middleware.api_group(&route.excluded),
+        None => MiddlewareGroup::new(),
     };
-
-    group.without(&route.excluded)
+    if route.precognitive {
+        group.prepend(super::precognition::HandlePrecognitiveRequests);
+    }
+    group
 }
 
-fn compile_paths<B: BoundaryLayer>(
-    routes: Vec<(&Route, Vec<String>)>,
+fn compile_fallback<B: BoundaryLayer>(
     fallbacks: Vec<(&Route, Vec<String>)>,
     middleware: &MiddlewareConfig,
     serving: &Serving<B>,
     public_path: &Path,
     assets: Arc<Assets>,
-) -> axum::Router {
-    let mut by_path: IndexMap<String, (MethodRouter, Option<&Route>)> = IndexMap::new();
-
-    for (route, paths) in routes {
-        let compiled = compile_route(route, middleware, serving);
-
-        for path in paths {
-            let (method_router, api_route) = by_path.entry(path).or_default();
-            *method_router = std::mem::take(method_router).merge(compiled.clone());
-            if route.group == Some(Group::Api) {
-                api_route.get_or_insert(route);
-            }
-        }
-    }
-
-    let mut router = axum::Router::new();
-    for (path, (method_router, api_route)) in by_path {
-        // A path with an API route answers other methods for that route, so its `405` is JSON...
-        let method_router = match api_route {
-            Some(route) => {
-                method_router.fallback_service(axum::routing::any(method_not_allowed).layer(WithCurrentRoute {
-                    route: identity(route),
-                    limits: Limits::default(),
-                }))
-            }
-            None => method_router,
-        };
-        router = router.route(&path, method_router);
-    }
-
+) -> MethodRouter {
     let mut fallback = axum::Router::new();
     let mut root_fallback = None;
     for (route, paths) in fallbacks {
@@ -791,30 +778,19 @@ fn compile_paths<B: BoundaryLayer>(
         .call_fallback_on_method_not_allowed(true)
         .fallback(ServeAssets { assets, fallback });
 
-    router
-        .fallback_service(axum::routing::any(move |request: axum::extract::Request| {
-            let static_files = static_files.clone();
-            async move {
-                match unmatched(request).await {
-                    Ok(response) => response,
-                    Err(request) => static_files
-                        .oneshot(request)
-                        .await
-                        .expect("file serving is infallible")
-                        .into_response(),
-                }
+    axum::routing::any(move |request: axum::extract::Request| {
+        let static_files = static_files.clone();
+        async move {
+            match unmatched(request).await {
+                Ok(response) => response,
+                Err(request) => static_files
+                    .oneshot(request)
+                    .await
+                    .expect("file serving is infallible")
+                    .into_response(),
             }
-        }))
-        .method_not_allowed_fallback(method_not_allowed)
-}
-
-/// Axum adds `Allow`, and `OPTIONS` returns it with a successful response instead of a `405`.
-async fn method_not_allowed(method: Method) -> axum::response::Response {
-    if method == Method::OPTIONS {
-        StatusCode::OK.into_response()
-    } else {
-        abort(405).into_response()
-    }
+        }
+    })
 }
 
 pub(super) async fn not_found() -> Error {
@@ -824,22 +800,27 @@ pub(super) async fn not_found() -> Error {
 fn identity(route: &Route) -> Arc<RouteIdentity> {
     Arc::new(RouteIdentity {
         handler: route.target.handler(),
-        handler_name: route.target.to_string(),
-        uri: Arc::from(route.uri.as_str()),
-        domain: route.domain.clone(),
         group: route.group,
         head: (!route.head.is_empty()).then(|| Arc::new(route.head.clone())),
         scoped_bindings: route.scoped_bindings,
         fields: super::pattern::fields(&route.uri),
-        location: route.location,
+        extractors: Arc::clone(&route.extractors),
+        details: Arc::new(RouteDetails {
+            methods: method_names(&route.methods),
+            domain: route.domain.clone(),
+            uri: route.uri.clone(),
+            handler: route.target.to_string(),
+            location: route.location,
+        }),
     })
 }
 
 fn compile_route<B: BoundaryLayer>(route: &Route, middleware: &MiddlewareConfig, serving: &Serving<B>) -> MethodRouter {
-    let identity = identity(route);
-
     let group_middleware = group_middleware(route, middleware);
-    let limits = route.middleware.limits().or(group_middleware.limits());
+    let current_route = WithCurrentRoute {
+        route: identity(route),
+        limits: route.middleware.limits().or(group_middleware.limits()),
+    };
     let is_fallback = matches!(route.target, Target::Fallback(_));
 
     // Without group or route middleware, as API routes usually are, one `route_layer` holds all three...
@@ -847,10 +828,7 @@ fn compile_route<B: BoundaryLayer>(route: &Route, middleware: &MiddlewareConfig,
     if route.middleware.is_empty() && group_middleware.is_empty() && !is_fallback {
         return route.handler.clone().route_layer(
             tower::ServiceBuilder::new()
-                .layer(WithCurrentRoute {
-                    route: identity,
-                    limits,
-                })
+                .layer(current_route)
                 .layer(serving.leaf_boundary.clone())
                 .layer(limits::Enforce)
                 .into_inner(),
@@ -861,10 +839,6 @@ fn compile_route<B: BoundaryLayer>(route: &Route, middleware: &MiddlewareConfig,
     let handler = route.handler.clone().layer(limits::Enforce);
     let handler = route.middleware.apply_to_route(boundary(handler), &boundary);
     let handler = group_middleware.apply_to_route(handler, &boundary);
-    let current_route = WithCurrentRoute {
-        route: identity,
-        limits,
-    };
 
     // A fallback's other methods skip its middleware but keep its route, so a `404` under the API...
     // prefix renders as JSON...
@@ -886,11 +860,12 @@ impl<S> tower::Layer<S> for WithCurrentRoute {
     type Service = WithCurrentRouteService<S>;
 
     fn layer(&self, inner: S) -> Self::Service {
-        let has_path_params = self.route.uri.contains('{');
-        let static_current_route = (!has_path_params && self.route.domain.is_none()).then(|| {
+        let has_path_params = self.route.details.uri.contains('{');
+        let static_current_route = (!has_path_params && self.route.details.domain.is_none()).then(|| {
             Arc::new(CurrentRoute {
                 route: Arc::clone(&self.route),
                 params: Vec::new(),
+                extractors: None,
             }) as Arc<dyn Any + Send + Sync>
         });
         WithCurrentRouteService {
@@ -953,7 +928,7 @@ where
     fn call(&mut self, request: axum::extract::Request) -> Self::Future {
         if !self.has_path_params {
             let (mut parts, body) = request.into_parts();
-            let params = if self.route.domain.is_some() {
+            let params = if self.route.details.domain.is_some() {
                 parts
                     .extensions
                     .remove::<DomainParams>()
@@ -983,7 +958,7 @@ where
     }
 }
 
-fn attach_current_route(
+pub(super) fn attach_current_route(
     parts: &mut http::request::Parts,
     route: Arc<RouteIdentity>,
     params: Vec<(String, String)>,
@@ -995,13 +970,13 @@ fn attach_current_route(
     let mut params = Some(params);
     Context::with_current(|context| {
         if let Some(request) = context.request() {
-            request.set_route(Arc::clone(&route.uri));
-            request.set_route_location(route.location);
+            request.set_route(Arc::clone(&route.details));
             let current = match static_current_route {
                 Some(prebuilt) => Arc::clone(prebuilt),
                 None => Arc::new(CurrentRoute {
                     route: Arc::clone(&route),
                     params: params.take().unwrap_or_default(),
+                    extractors: None,
                 }),
             };
             request.set_current_route(current);
@@ -1012,19 +987,20 @@ fn attach_current_route(
         }
     });
     if let Some(span) = parts.extensions.get::<crate::foundation::telemetry::RequestSpan>() {
-        span.0.record("route", route.uri.as_ref());
-        span.0.record("http.route", route.uri.as_ref());
-        #[cfg(feature = "opentelemetry")]
-        {
-            let method = crate::foundation::telemetry::http_method(parts.method.as_str()).name;
-            crate::foundation::telemetry::rename(&span.0, format!("{method} {}", route.uri));
-        }
+        let uri = route.details.uri.as_str();
+        span.0.record("route", uri);
+        span.0.record("http.route", uri);
+        let method = crate::foundation::telemetry::http_method(parts.method.as_str()).name;
+        crate::foundation::telemetry::rename(&span.0, format!("{method} {uri}"));
     }
     if !recorded {
-        parts.extensions.insert(crate::container::RouteLocation(route.location));
+        parts
+            .extensions
+            .insert(crate::container::RouteLocation(route.details.location));
         parts.extensions.insert(CurrentRoute {
             route,
             params: params.take().unwrap_or_default(),
+            extractors: None,
         });
     }
     if !limits.is_empty() {
@@ -1055,7 +1031,7 @@ where
         Err(_) => Vec::new(),
     };
 
-    if route.domain.is_some()
+    if route.details.domain.is_some()
         && let Some(DomainParams(mut domain)) = parts.extensions.remove::<DomainParams>()
     {
         domain.append(&mut params);

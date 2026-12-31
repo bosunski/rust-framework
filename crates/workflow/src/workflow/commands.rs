@@ -1,5 +1,3 @@
-use std::collections::BTreeMap;
-
 use comfy_table::Cell;
 use jiff::{SignedDuration, Timestamp};
 
@@ -10,6 +8,7 @@ use crate::Result;
 use crate::console::theme::{Tone, elapsed, type_label};
 use crate::console::{Commands, Console, ConsoleInternals as _, clap};
 use crate::context::{Context, Internals};
+use crate::queue::{QueueManager, QueueManagerInternals as _};
 
 pub fn register(commands: &mut Commands) {
     commands
@@ -74,7 +73,7 @@ struct Select {
     #[arg(long = "attribute", value_name = "NAME=VALUE", value_parser = parse_attribute)]
     attributes: Vec<(String, String)>,
     /// Select at most this many runs.
-    #[arg(long, default_value_t = 50, value_name = "COUNT")]
+    #[arg(long, default_value_t = super::DEFAULT_LIMIT, value_name = "COUNT")]
     limit: usize,
 }
 
@@ -116,35 +115,12 @@ struct List {
     json: bool,
 }
 
-/// A run as `workflow:list --json` prints it.
-#[derive(serde::Serialize)]
-struct Listed<'a> {
-    id: RunId,
-    workflow: &'a str,
-    status: Status,
-    attributes: &'a BTreeMap<String, String>,
-    wake_at: Option<Timestamp>,
-    created_at: Timestamp,
-    finished_at: Option<Timestamp>,
-}
-
 #[crate::console::command]
 impl List {
     async fn handle(self, console: &mut Console) -> Result<()> {
         let runs = store()?.list(self.select.filter()).await?;
         if self.json {
-            let listed: Vec<Listed<'_>> = runs
-                .iter()
-                .map(|run| Listed {
-                    id: run.id,
-                    workflow: &run.workflow,
-                    status: run.status,
-                    attributes: &run.attributes,
-                    wake_at: run.wake_at.filter(|_| !run.status.has_ended()),
-                    created_at: run.created_at,
-                    finished_at: run.finished_at,
-                })
-                .collect();
+            let listed: Vec<_> = runs.into_iter().map(super::RunSummary::new).collect();
             console.line(serde_json::to_string(&listed)?);
             return Ok(());
         }
@@ -288,12 +264,11 @@ impl Retry {
                 continue;
             };
             let id = run.id;
-            if !store.retry(id, now()).await? {
+            if !advance::retry(&*store, &run).await? {
                 console.error(format!("workflow run `{id}` hasn't failed, or its data was deleted"));
                 failing = true;
                 continue;
             }
-            advance::schedule(id, &run.workflow, &run.connection, &run.queue, None).await?;
             console.success(format!("Workflow run `{id}` retried."));
         }
 
@@ -408,6 +383,25 @@ async fn select_unfinished(store: &dyn super::ErasedStore, filter: Filter) -> Re
     Ok(runs.into_iter().take(filter.limit).map(|run| run.id).collect())
 }
 
+/// How long a due wake-up may wait in the queue before `workflow:recover` counts it as lost.
+const RECOVERY_WAIT: SignedDuration = SignedDuration::from_mins(15);
+
+/// Whether the run became due so recently that its wake-up may still be in the queue.
+///
+/// The `sync` connection never queues a later wake-up, so its runs don't wait.
+fn may_be_queued(run: &RunRecord, now: Timestamp) -> Result<bool> {
+    let waiting = matches!(run.status, Status::Pending | Status::Waiting);
+    let recent = run
+        .wake_at
+        .is_some_and(|wake_at| wake_at <= now && now.duration_since(wake_at) < RECOVERY_WAIT);
+    if !waiting || !recent {
+        return Ok(false);
+    }
+
+    let context = Context::expect("a workflow command");
+    Ok(!QueueManager::of(context.services()).runs_inline(&run.connection)?)
+}
+
 /// Wake overdue workflow runs.
 #[derive(clap::Parser)]
 #[command(name = "workflow:recover")]
@@ -416,12 +410,17 @@ struct Recover;
 #[crate::console::command]
 impl Recover {
     async fn handle(self, console: &mut Console) -> Result<()> {
-        let runs = store()?.overdue(now()).await?;
-        for run in &runs {
+        let now = now();
+        let mut woken = 0;
+        for run in store()?.overdue(now).await? {
+            if may_be_queued(&run, now)? {
+                continue;
+            }
             advance::schedule(run.id, &run.workflow, &run.connection, &run.queue, None).await?;
+            woken += 1;
         }
 
-        match runs.len() {
+        match woken {
             0 => console.info("No overdue workflow runs found."),
             1 => console.success("1 workflow run woken."),
             woken => console.success(format!("{woken} workflow runs woken.")),

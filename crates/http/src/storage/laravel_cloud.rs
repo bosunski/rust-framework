@@ -2,14 +2,19 @@
 //! S3-compatible API. Requests are signed with AWS Signature Version 4 and sent with `reqwest`,
 //! so the driver needs neither the AWS SDK nor a Cargo feature.
 
-use super::bucket::{Bucket, Head, ListPage, Object, Range, backend, invalid_response};
+use super::bucket::{
+    Bucket, Head, ListPage, MAX_SERVER_SIDE_COPY_SIZE, Object, Range, backend, invalid_response, refused_delete,
+    should_stream_copy,
+};
 use super::{Metadata, error};
-use crate::Result;
 use crate::config::filesystems::LaravelCloudDisk;
+use crate::{Error, Result};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use futures_util::StreamExt;
 use hmac::{Hmac, KeyInit, Mac};
 use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use md5::Md5;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -175,9 +180,10 @@ impl LaravelCloud {
         if self.config.endpoint != source.config.endpoint {
             return Ok(false);
         }
-        if source.metadata(path).await?.size > 5 * 1024 * 1024 * 1024 {
+        if source.metadata(path).await?.size > MAX_SERVER_SIDE_COPY_SIZE {
             return Ok(false);
         }
+
         let mut headers = HeaderMap::new();
         let copy_source = format!("/{}/{}", encode(&source.config.bucket), encode_path(path));
         headers.insert(
@@ -190,12 +196,17 @@ impl LaravelCloud {
         };
         match result {
             Ok(()) => Ok(true),
-            Err(error) if matches!(service_code(&error), Some("AccessDenied" | "NotImplemented")) => Ok(false),
+            Err(error) if should_stream_copy(service_code(&error)) => Ok(false),
             Err(error) => Err(error),
         }
     }
 
-    pub fn presign(&self, path: &str, expires: SystemTime, upload: bool) -> Result<super::web::SignedRequest> {
+    pub(super) fn presign(
+        &self,
+        path: &str,
+        expires: SystemTime,
+        operation: super::web::Operation<'_>,
+    ) -> Result<super::web::SignedRequest> {
         let now = SystemTime::now();
         let seconds = expires
             .duration_since(now)
@@ -207,16 +218,20 @@ impl LaravelCloud {
                 "Laravel Cloud can't sign a URL that lasts more than seven days",
             ));
         }
-        let method = if upload { Method::PUT } else { Method::GET };
-        let url = self.presigned_url(&method, path, now, seconds)?;
-        Ok(super::web::SignedRequest {
-            url,
-            method,
-            headers: HeaderMap::new(),
-        })
-    }
-
-    fn presigned_url(&self, method: &Method, path: &str, now: SystemTime, seconds: u64) -> Result<String> {
+        let method = operation.method();
+        let mut url = self.url(&self.path(path), "")?;
+        let mut headers = BTreeMap::from([("host".to_owned(), host(&url))]);
+        let mut required = HeaderMap::new();
+        if let super::web::Operation::Upload(Some(value)) = operation {
+            required.insert(header::CONTENT_TYPE, HeaderValue::try_from(value)?);
+            let canonical = value
+                .split(' ')
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            headers.insert("content-type".into(), canonical);
+        }
+        let names = signed_header_names(&headers);
         let date = amz_date(now)?;
         let scope = scope(&date, &self.config.region);
         let credential = format!("{}/{scope}", self.config.credentials.access_key);
@@ -226,23 +241,27 @@ impl LaravelCloud {
             ("X-Amz-Credential", credential.as_str()),
             ("X-Amz-Date", date.as_str()),
             ("X-Amz-Expires", expires.as_str()),
-            ("X-Amz-SignedHeaders", "host"),
+            ("X-Amz-SignedHeaders", names.as_str()),
         ];
         if let Some(token) = &self.config.credentials.session_token {
             query.push(("X-Amz-Security-Token", token));
         }
-        let url = self.url(&self.path(path), &canonical_query(&query))?;
-        let headers = BTreeMap::from([("host".to_owned(), host(&url))]);
+        query.extend(operation.response_parameters());
+        url.set_query(Some(&canonical_query(&query)));
         let (_, signature) = sign(
             &self.config.credentials.secret_key,
             &self.config.region,
             &date,
-            method,
+            &method,
             &url,
             &headers,
             "UNSIGNED-PAYLOAD",
         );
-        Ok(format!("{url}&X-Amz-Signature={signature}"))
+        Ok(super::web::SignedRequest {
+            url: format!("{url}&X-Amz-Signature={signature}"),
+            method,
+            headers: required,
+        })
     }
 }
 
@@ -283,6 +302,32 @@ impl Bucket for LaravelCloud {
         self.send(Method::DELETE, key, &[], HeaderMap::new(), Bytes::new())
             .await?;
         Ok(())
+    }
+
+    async fn delete_batch(&self, keys: &[String]) -> Result<Vec<(String, Error)>> {
+        let mut xml = String::from("<Delete><Quiet>true</Quiet>");
+        for key in keys {
+            let _ = write!(xml, "<Object><Key>{}</Key></Object>", escape(key));
+        }
+        xml.push_str("</Delete>");
+        let digest = STANDARD.encode(Md5::digest(&xml));
+        let headers = HeaderMap::from_iter([(
+            header::HeaderName::from_static("content-md5"),
+            HeaderValue::from_str(&digest).map_err(backend)?,
+        )]);
+        let response = self
+            .send(Method::POST, "", &[("delete", "")], headers, xml.into())
+            .await?;
+        let xml = response.text().await.map_err(backend)?;
+        elements(&xml, "Error")
+            .map(|error| {
+                refused_delete(
+                    element(error, "Key"),
+                    &element(error, "Code").unwrap_or_default(),
+                    &element(error, "Message").unwrap_or_default(),
+                )
+            })
+            .collect()
     }
 
     async fn list_page(&self, prefix: &str, delimiter: bool, max_keys: u16, token: Option<&str>) -> Result<ListPage> {
@@ -444,6 +489,10 @@ fn scope(date: &str, region: &str) -> String {
     format!("{}/{region}/s3/aws4_request", &date[..8])
 }
 
+fn signed_header_names(headers: &BTreeMap<String, String>) -> String {
+    headers.keys().map(String::as_str).collect::<Vec<_>>().join(";")
+}
+
 /// Signs a request with AWS Signature Version 4. `headers` holds every signed header, including
 /// `host`, by lowercase name. Returns the signed header names and the signature.
 fn sign(
@@ -456,7 +505,7 @@ fn sign(
     payload: &str,
 ) -> (String, String) {
     let scope = scope(date, region);
-    let names = headers.keys().map(String::as_str).collect::<Vec<_>>().join(";");
+    let names = signed_header_names(headers);
     let mut canonical = format!("{method}\n{}\n{}\n", url.path(), url.query().unwrap_or_default());
     for (name, value) in headers {
         let _ = writeln!(canonical, "{name}:{value}");
@@ -535,6 +584,8 @@ fn escape(text: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+        // XML parsers read a bare carriage return as a line feed, which would name another object...
+        .replace('\r', "&#13;")
 }
 
 #[cfg(test)]
