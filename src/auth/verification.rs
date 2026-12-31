@@ -5,12 +5,15 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::extract::FromRequestParts;
 use http::request::Parts;
+use laravel_core::event::emit;
 use sha1::{Digest, Sha1};
 use subtle::ConstantTimeEq;
 
+use super::events::EmailVerified;
 use super::{Auth, MustVerifyEmail, Provider, Registry};
 use crate::error::{Error, Result};
 use crate::http::Request;
+use crate::lang;
 use crate::mail::{self, Address, Mailable, Message};
 use crate::routing::HandlerId;
 use crate::routing::signed::temporary_signed_route_to;
@@ -197,10 +200,14 @@ impl<U: MustVerifyEmail> EmailVerification<U> {
         }
 
         self.provider.mark_email_as_verified(&user).await?;
-        self.provider
+        let user = self
+            .provider
             .find(&user.auth_id())
             .await?
-            .ok_or_else(super::unauthenticated)
+            .ok_or_else(super::unauthenticated)?;
+        emit(EmailVerified { user: user.clone() }).await;
+
+        Ok(user)
     }
 }
 
@@ -221,7 +228,7 @@ impl Mailable for VerificationEmail {
         let minutes = LIFETIME.as_secs() / 60;
 
         Ok(Message::new()
-            .subject("Verify your email address")
+            .subject(lang::get!("Verify your email address"))
             .view(view("laravel::auth.verify-email", data! { url => self.url, minutes })))
     }
 }

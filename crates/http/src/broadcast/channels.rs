@@ -1,3 +1,4 @@
+use std::any::TypeId;
 use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
@@ -70,6 +71,7 @@ struct Route {
     kind: Kind,
     pattern: String,
     segments: Vec<Segment>,
+    extractors: Arc<[TypeId]>,
     authorize: Authorize,
 }
 
@@ -141,6 +143,7 @@ impl Channels {
         self.register(
             Kind::Private,
             pattern,
+            H::extractors(),
             Arc::new(move |request| {
                 let handler = handler.clone();
                 Box::pin(async move {
@@ -171,6 +174,7 @@ impl Channels {
         self.register(
             Kind::Presence,
             pattern,
+            H::extractors(),
             Arc::new(move |request| {
                 let handler = handler.clone();
                 Box::pin(async move {
@@ -192,7 +196,7 @@ impl Channels {
     }
 
     #[track_caller]
-    fn register(&mut self, kind: Kind, pattern: &str, authorize: Authorize) -> &mut Self {
+    fn register(&mut self, kind: Kind, pattern: &str, extractors: Arc<[TypeId]>, authorize: Authorize) -> &mut Self {
         assert!(
             !self
                 .routes
@@ -225,6 +229,7 @@ impl Channels {
             kind,
             pattern: pattern.to_owned(),
             segments,
+            extractors,
             authorize,
         });
         self
@@ -235,30 +240,34 @@ impl Channels {
         if let Some(session) = request.extension::<crate::session::Session>() {
             session.reflash();
         }
-        let socket = request
-            .input("socket_id")
-            .and_then(crate::http::input::InputValue::as_str)
-            .ok_or_else(|| crate::abort_with(400, "Broadcast authorization requires a `socket_id` string."))?;
+
+        let required_string = |field: &str| {
+            request
+                .input(field)
+                .and_then(crate::http::input::InputValue::as_str)
+                .ok_or_else(|| crate::abort_with(400, format!("Broadcast authorization requires a `{field}` string.")))
+        };
+        let socket = required_string("socket_id")?;
         super::validate_socket(socket)?;
-        let wire = request
-            .input("channel_name")
-            .and_then(crate::http::input::InputValue::as_str)
-            .ok_or_else(|| crate::abort_with(400, "Broadcast authorization requires a `channel_name` string."))?;
+        let wire = required_string("channel_name")?;
         let (kind, logical) = requested_channel(wire)?;
+
         let (route, captures) = self
             .routes
             .iter()
             .filter(|route| route.kind == kind)
             .find_map(|route| route.captures(logical).map(|captures| (route, captures)))
             .ok_or_else(|| crate::abort(403))?;
+
         let config = crate::config();
-        let connection = self.connection.as_ref().unwrap_or(&config.broadcasting.default);
-        let settings =
-            match super::connection(&config.broadcasting, connection).map_err(|error| crate::error::fail(error))? {
-                ConnectionConfig::Reverb(settings) => settings,
-                ConnectionConfig::Log | ConnectionConfig::Discard => return Err(crate::abort(403)),
-                _ => unreachable!("every broadcast connection the configuration defines is handled above"),
-            };
+        let name = self.connection.as_ref().unwrap_or(&config.broadcasting.default);
+        let connection = super::connection(&config.broadcasting, name).map_err(|error| crate::error::fail(error))?;
+        let settings = match connection {
+            ConnectionConfig::Reverb(settings) => settings,
+            ConnectionConfig::Log | ConnectionConfig::Discard => return Err(crate::abort(403)),
+            _ => unreachable!("every broadcast connection the configuration defines is handled above"),
+        };
+
         let socket = socket.to_owned();
         let wire = wire.to_owned();
         let mut current = request
@@ -266,8 +275,10 @@ impl Channels {
             .expect("channels run as a route's handler")
             .clone();
         current.params = captures;
+        current.extractors = Some(Arc::clone(&route.extractors));
         let mut raw = request.into_http();
         raw.extensions_mut().insert(current);
+
         let member = match (route.authorize)(raw).await {
             Ok(member) => member,
             Err(response) => return Ok(response),
@@ -281,6 +292,7 @@ impl Channels {
             })
             .transpose()?;
         let response = super::grant(settings, &socket, &wire, channel_data);
+
         Ok(axum::Json(response).into_response())
     }
 }
@@ -319,8 +331,8 @@ impl Route {
 }
 
 impl crate::routing::Handler<(Channels,)> for Channels {
-    fn into_method_router(self, filter: axum::routing::MethodFilter) -> axum::routing::MethodRouter {
-        axum::routing::on(filter, self)
+    fn into_method_router(self, filter: axum::routing::MethodFilter) -> (axum::routing::MethodRouter, Arc<[TypeId]>) {
+        (axum::routing::on(filter, self), Arc::from([]))
     }
 }
 
@@ -342,6 +354,10 @@ impl Handler<(Channels,), ()> for Channels {
 #[doc(hidden)]
 pub trait ChannelHandler<T, D>: Clone + Send + Sync + 'static {
     fn call(self, request: axum::extract::Request) -> BoxFuture<'static, std::result::Result<D, Response>>;
+
+    fn extractors() -> Arc<[TypeId]> {
+        Arc::from([])
+    }
 }
 
 trait IntoDecision<D> {
@@ -406,8 +422,8 @@ macro_rules! channel_handler {
             F: FnOnce($($part,)* $last) -> Fut + Clone + Send + Sync + 'static,
             Fut: Future + Send + 'static,
             Fut::Output: IntoDecision<D>,
-            $($part: FromRequestParts<()> + Send,)*
-            $last: FromRequest<(), M> + Send,
+            $($part: FromRequestParts<()> + Send + 'static,)*
+            $last: FromRequest<(), M> + Send + 'static,
             M: 'static,
         {
             fn call(self, request: axum::extract::Request) -> BoxFuture<'static, std::result::Result<D, Response>> {
@@ -419,6 +435,10 @@ macro_rules! channel_handler {
                     self($($value,)* $last_value).await.into_decision().map_err(IntoResponse::into_response)
                 })
             }
+
+            fn extractors() -> Arc<[TypeId]> {
+                Arc::from([$(TypeId::of::<$part>(),)* TypeId::of::<$last>()])
+            }
         }
     };
 }
@@ -428,7 +448,7 @@ where
     F: FnOnce(A) -> Fut + Clone + Send + Sync + 'static,
     Fut: Future + Send + 'static,
     Fut::Output: IntoDecision<D>,
-    A: FromRequest<(), M> + Send,
+    A: FromRequest<(), M> + Send + 'static,
     M: 'static,
 {
     fn call(self, request: axum::extract::Request) -> BoxFuture<'static, std::result::Result<D, Response>> {
@@ -439,6 +459,10 @@ where
                 .into_decision()
                 .map_err(IntoResponse::into_response)
         })
+    }
+
+    fn extractors() -> Arc<[TypeId]> {
+        Arc::from([TypeId::of::<A>()])
     }
 }
 

@@ -1,5 +1,7 @@
 use std::fmt;
-use std::time::{SystemTime, UNIX_EPOCH};
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 
 use axum::extract::FromRequestParts;
 use http::request::Parts;
@@ -38,10 +40,11 @@ impl RequestId {
         let mut bytes = [0_u8; 16];
 
         if getrandom::fill(&mut bytes).is_err() {
-            let nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos();
+            #[cfg(not(target_arch = "wasm32"))]
+            let now = SystemTime::now();
+            #[cfg(target_arch = "wasm32")]
+            let now = crate::clock::system_now();
+            let nanos = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
             bytes = nanos.to_be_bytes();
         }
 

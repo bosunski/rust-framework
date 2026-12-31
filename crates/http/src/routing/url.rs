@@ -99,16 +99,10 @@ pub fn to(path: &str) -> String {
 #[must_use]
 pub fn vendor_asset(namespace: &str, path: &str) -> String {
     let context = Context::expect("laravel::url::vendor_asset()");
-    let url = format!(
-        "{}/vendor/{namespace}/{}",
-        context.origin(),
-        path.trim_start_matches('/')
-    );
+    let path = path.trim_start_matches('/');
+    let url = format!("{}/vendor/{namespace}/{path}", context.origin());
 
-    match context
-        .part::<crate::routing::assets::Assets>()
-        .hash(namespace, path.trim_start_matches('/'))
-    {
+    match context.part::<crate::routing::assets::Assets>().hash(namespace, path) {
         Some(hash) => format!("{url}?id={hash}"),
         None => url,
     }
@@ -144,7 +138,7 @@ macro_rules! display_route_param {
 display_route_param!(
     str, String, u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize
 );
-display_route_param!(uuid::Uuid, ulid::Ulid);
+display_route_param!(uuid::Uuid, crate::str::Ulid);
 
 impl<T: RouteParam + ?Sized> RouteParam for &T {
     fn to_route_param(&self) -> String {

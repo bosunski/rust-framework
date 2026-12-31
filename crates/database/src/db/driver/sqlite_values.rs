@@ -88,19 +88,8 @@ impl SqliteRow {
         self.columns.iter().map(String::as_str).collect()
     }
 
-    pub(crate) fn column_index(&self, name: &str) -> Result<usize, DatabaseError> {
-        if let Some(pos) = self.columns.iter().position(|c| c == name) {
-            return Ok(pos);
-        }
-        Err(DatabaseError::ColumnNotFound(name.to_owned()))
-    }
-
-    pub(crate) fn check_position(&self, index: usize) -> Result<usize, DatabaseError> {
-        if index < self.values.len() {
-            Ok(index)
-        } else {
-            Err(DatabaseError::ColumnNotFound(index.to_string()))
-        }
+    pub(crate) fn column_index(&self, name: &str) -> Option<usize> {
+        self.columns.iter().position(|c| c == name)
     }
 
     pub(crate) fn is_null(&self, index: usize) -> Result<bool, DatabaseError> {
@@ -117,6 +106,16 @@ impl SqliteRow {
             Some(cell) => Ok(cell),
             None => Err(DatabaseError::ColumnNotFound(index.to_string()).into()),
         }
+    }
+
+    pub(crate) fn raw_column(&self, index: usize) -> crate::Result<crate::db::RawColumn<'_>> {
+        let (type_name, bytes) = match self.cell(index)? {
+            SqliteCell::Text(text) => ("text", text.as_bytes()),
+            SqliteCell::Blob(bytes) => ("blob", bytes.as_slice()),
+            other => return Err(sqlite_type_mismatch("RawColumn", other)),
+        };
+
+        Ok(crate::db::RawColumn { type_name, bytes })
     }
 
     pub(crate) fn decode_bool(&self, index: usize) -> crate::Result<bool> {

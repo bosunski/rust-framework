@@ -98,6 +98,29 @@ pub async fn add_server_timing(request: Request, next: Next) -> Response {
 }
 ```
 
+When a middleware needs to replace a response's body without dropping its status code or headers such as `Retry-After` and `Set-Cookie`, call `with_body`. It strips stale headers about the old body (such as `Content-Length`, `Content-Type`, and `ETag`) and applies the new body's headers instead:
+
+```rust
+use laravel::http::{Next, middleware};
+use laravel::prelude::*;
+use serde_json::json;
+
+#[middleware]
+pub async fn wrap_not_found(request: Request, next: Next) -> Response {
+    let response = next.run(request).await;
+
+    if response.status() != StatusCode::NOT_FOUND {
+        return response;
+    }
+
+    response
+        .with_body(Json(json!({ "error": "Not found" })))
+        .with_header("content-type", "application/problem+json")
+}
+```
+
+To inspect or reformat responses produced by Laravel's error handler inside middleware, call `response.error()`. To learn more about customizing error responses, check out the [error handling guide](errors.md#formatting-json-error-responses).
+
 <a name="registering-middleware"></a>
 ## Registering middleware
 
@@ -312,6 +335,17 @@ List your load balancer's IP addresses or networks in `src/app.rs`:
 If you don't know your load balancer's address, you may trust whichever proxy calls your application with `"*"`. The client's IP address is then the one that proxy saw, the last address in `X-Forwarded-For` that isn't the proxy's own. Addresses before it may have come from the client, so Laravel ignores them.
 
 On [Laravel Cloud](https://laravel.com/cloud), you don't need to configure anything. Unless you list proxies yourself, Laravel trusts the proxy that calls your application there, as `"*"` does.
+
+By default, Laravel believes every `X-Forwarded-*` header that a trusted proxy sends, including `X-Forwarded-Host`, which replaces the request's host. Some proxies set `X-Forwarded-For` themselves but pass `X-Forwarded-Host` along exactly as the client sent it, so a client could choose the host in the URLs your application generates. If your proxy does this, list the headers it sets with `trust_forwarded_headers`:
+
+```rust
+.with_middleware(|middleware, _| {
+    middleware.trust_proxies(["10.0.0.0/8"]);
+    middleware.trust_forwarded_headers(["X-Forwarded-For", "X-Forwarded-Proto"]);
+})
+```
+
+Laravel removes the forwarded headers you leave out from every request. In this example, `request.ip()` still returns the client's address, while `request.origin()` uses the host your proxy sent in the `Host` header.
 
 > [!WARNING]
 > If requests pass through more than one proxy, such as a CDN in front of your load balancer, `"*"` reports the address of the proxy before the last one. List the networks of every proxy instead, so Laravel skips them all and finds the client.

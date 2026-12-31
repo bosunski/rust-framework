@@ -6,6 +6,250 @@ When upgrading across multiple versions, apply each version section between your
 
 ---
 
+<a name="v0-7-0"></a>
+## v0.7.0
+
+### Breaking API changes
+
+#### `config::app::App` has a new field
+
+`laravel::config::app::App` now has an `asset_url` field of type `Option<String>`. If you build this struct with a literal that lists every field, add `asset_url: None`, or fill the fields you don't set with `..App::from_env(env)`.
+
+**What to search for:** `App {` across `src/config/` and `tests/`.
+
+---
+
+### Behavioral changes and optional cleanups
+
+- **Asset URLs.** If your environment sets `ASSET_URL`, your pages now load their built Vite assets from that URL. Earlier versions ignored the variable at runtime. Before you deploy, upload `public/build` to [your CDN](templates.md#serving-assets-from-a-cdn), or remove `ASSET_URL`.
+- **Files in AI conversations.** A stored conversation now keeps a reference to each file you attach from a storage disk or a local path, and reads the file again on later turns. If your application deletes those files after the first reply, keep them for as long as the [conversation](ai.md#conversations) may continue. Uploads are still saved with the message.
+- **Files sent to OpenAI-compatible providers.** Laravel now sends PDFs, audio, and other files to these providers. Earlier versions left out everything except images without telling you. A file that isn't an image can't be attached by URL, so `Attachment::from_url` now returns an error for one. Attach the file's contents instead.
+- **Web search domains.** OpenAI and xAI now follow the domains you allow or block on `web_search()`. Gemini can't filter by domain, so a request that includes a domain filter now fails instead of searching every site. Remove the filter from agents that use Gemini.
+- **Null search filters.** Typesense can't filter by `null`, so those searches now return an error. Index a boolean field, such as `has_author`, and filter by it instead. Meilisearch still supports `is_null` and `is_not_null`, but returns an error when you compare a range or a list with `null`.
+- **Workflow recovery.** `workflow:recover` now waits until a run is 15 minutes overdue before it queues the run again, so it doesn't repeat jobs that are still in a busy queue. If you run the command by hand after you clear a queue, run it again after 15 minutes.
+- **SQS region.** If your environment already sets `SQS_REGION`, the `sqs` connection now uses it instead of `AWS_DEFAULT_REGION`.
+- **Agent skills.** New applications now come with updated agent skills. The authentication skill covers two-factor authentication, personal access tokens, and password confirmation. Upgrading the framework doesn't change the skills in your repository, so ask your coding agent to update them:
+
+    ```text
+    Update the skills in .agents/skills to match https://github.com/laravel/rust/tree/v0.7.0/.agents/skills. Keep any changes and skills we added ourselves, and add any new skills to the Skills section of AGENTS.md.
+    ```
+
+---
+
+<a name="v0-6-0"></a>
+## v0.6.0
+
+### Breaking API changes
+
+#### Some table names and route parameters have changed
+
+Laravel has new rules for forming English plurals and singulars. Most names stay the same, but a few models now read from a different table by default, and a few [resource routes](routing.md#resource-routes) have a different parameter name. Your code still compiles, so check these names before you deploy:
+
+| Model | Table before | Table after |
+| --- | --- | --- |
+| `Feedback` | `feedbacks` | `feedback` |
+| `Medium` | `mediums` | `media` |
+| `Schema` | `schemata` | `schemas` |
+| `CameraLens` | `camera_lens` | `camera_lenses` |
+| `Travel` | `travels` | `travel` |
+| `Energy` | `energy` | `energies` |
+
+| Resource | Parameter before | Parameter after |
+| --- | --- | --- |
+| `caches` | `{cach}` | `{cache}` |
+| `media` | `{media}` | `{medium}` |
+| `data` | `{datum}` | `{data}` |
+| `lenses` | `{lense}` | `{lens}` |
+
+These are examples, so also check your other models whose names are uncountable or irregular. If a table name changed, keep the existing table by naming it on the model:
+
+```rust
+#[model(table = "feedbacks")]
+pub struct Feedback {
+    pub id: i64,
+    pub message: String,
+}
+```
+
+The `constrained` method in migrations follows the same rules. If a migration calls `table.foreign_id("feedback_id").constrained()`, name the table with `table.foreign_id("feedback_id").references("feedbacks")` instead. The `plural` and `singular` string helpers also return the new spellings.
+
+**What to search for:** `#[model]` structs without a `table` option, `.constrained()`, `resource!`, `.plural()`, and `.singular()` across `src/` and `database/`.
+
+#### `isolation_lock_expires_at` is now `isolated_for`
+
+If a command struct defines `isolation_lock_expires_at` to choose when its [isolation lock](console.md#isolatable-commands) expires, rename the method to `isolated_for`. Its return type hasn't changed. Laravel ignores a method with the old name, so the lock would expire after the default of one hour.
+
+**What to search for:** `isolation_lock_expires_at` across `src/`.
+
+#### `RelationCount` is now `RelationAggregate<u64>`
+
+`User::posts.count()` and `count_where` now return `laravel::model::RelationAggregate<u64>` instead of `laravel::model::RelationCount`. Calls such as `User::posts.count().ge(3)` don't change. If you name the type, such as in a function signature, replace it.
+
+**What to search for:** `RelationCount` across `src/`.
+
+#### Configuration structs have new fields
+
+A struct literal that lists every field of these types no longer compiles. Add the new fields, or fill the fields you don't set from `from_env`, as in `..S3Disk::from_env(env)`:
+
+| Type | New fields |
+| --- | --- |
+| `laravel::config::filesystems::S3Disk` | `server_side_encryption`, `kms_key_id`, `bucket_key_enabled`, `storage_class` |
+| `laravel::config::mail::Mail` | `tries`, `backoff` |
+| `laravel::config::ai::Anthropic` | `headers` |
+| `laravel::config::cloud::Cloud` | `error_monitoring`, `command_uuid` |
+
+**What to search for:** `S3Disk {`, `Mail {`, `Anthropic {`, and `Cloud {` across `src/` and `tests/`.
+
+#### AI SDK types have new fields
+
+If you build or destructure these types yourself, such as in a custom AI provider, add the new field:
+
+| Type | New field | Value to use |
+| --- | --- | --- |
+| `Step`, `StepResponse` | `raw_usage` | `serde_json::Value::Null` |
+| `ProviderError` | `usage` | `None` |
+| `Event::StreamStart` | `conversation_id` | `None` |
+
+When you match on `Event::StreamStart`, you may end the pattern with `..` instead.
+
+**What to search for:** `StepResponse {`, `Step {`, `ProviderError {`, and `StreamStart {` across `src/` and `tests/`.
+
+#### `#[derive(Authenticatable)]` uses two more names
+
+The derive now adds a `token_can` method to your user type for checking [token scopes](api-authentication.md#checking-scopes). If your user already has a method with that name, rename yours.
+
+The derive also treats a field named `two_factor` as the user's [two-factor credentials](two-factor-authentication.md#setting-up). If you have a field with that name for something else, rename the field and keep its column with `#[column("two_factor")]`.
+
+**What to search for:** `fn token_can` and `two_factor:` in `src/models/`.
+
+#### The `distinct` rule needs a list
+
+`#[validate(distinct)]` on a field that holds one value, such as a `String`, is now a compile error. Earlier versions compiled it, but every request failed validation. To check one field across the items of a list, name that field on the list, as in `#[validate(distinct(email))]` on `invitees: Vec<Invitee>`.
+
+**What to search for:** `distinct` in `#[validate]` attributes across `src/`.
+
+---
+
+### Behavioral changes and optional cleanups
+
+- **Login throttling.** `attempt` and `validate` now allow [five attempts per minute](authentication.md#throttling-login-attempts) for each login and client network, even if you don't call `throttle`. If you count attempts yourself with `rate_limit::attempt`, remove that code. To allow a different number, call `throttle` on the attempt. When a login is throttled, JSON clients now receive a `429` response instead of a `422`.
+- **IP address columns.** On PostgreSQL, `table.ip_address(..)` now creates an `inet` column instead of `varchar(45)`. Your existing columns don't change, and `IpAddr` fields read both types. A `String` field can't read an `inet` column, though, so it fails on any database you migrate from scratch, such as your test database. Change the field to `std::net::IpAddr`, or change the migration to `table.string("ip_address").length(45)`.
+- **Upserts on MySQL and MariaDB.** If a row passed to [`upsert`](queries.md#upserts) conflicts with an existing row on a unique index other than the columns you named, the upsert now fails with a unique violation. Earlier versions updated the other row.
+- **Traditional Chinese.** Visitors whose language is `zh_TW` or `zh_HK` no longer see translations from `lang/zh.json`, because `zh` is Simplified Chinese. To translate your application for them, add `lang/zh_Hant.json`.
+
+---
+
+<a name="v0-5-0"></a>
+## v0.5.0
+
+### Breaking API changes
+
+#### Dispatching a job returns an `Option`
+
+Awaiting a dispatch now tells you whether Laravel queued the job. It returns `None` when a [unique job](queues.md#unique-jobs) is skipped because another dispatch already holds its lock:
+
+| Call | Before | After |
+| --- | --- | --- |
+| `queue::dispatch(job).await?` | `JobId` | `Option<JobId>` |
+| `queue::bulk(jobs).await?` | `Vec<JobId>` | `Vec<Option<JobId>>` |
+| `queue::chain(jobs).await?` | `ChainDispatched` | `Option<ChainDispatched>` |
+
+Calls that ignore the returned value don't change. If you store or return the ID, handle `None`. A job that isn't unique always returns `Some`.
+
+**What to search for:** `JobId`, `ChainDispatched`, and `let` bindings of `queue::dispatch`, `queue::bulk`, and `queue::chain` across `src/` and `tests/`.
+
+#### `retry_on_lost_connection` has been removed
+
+Laravel now retries queries after a lost connection by default, so `Query::retry_on_lost_connection` no longer exists. Remove each call to it.
+
+**What to search for:** `retry_on_lost_connection` across `src/`, `database/`, and `tests/`.
+
+#### `config::app::App` has `locale` and `fallback_locale` fields
+
+`laravel::config::app::App` gains `locale` and `fallback_locale`, read from `APP_LOCALE` and `APP_FALLBACK_LOCALE`. Both default to `en`. A struct literal that lists every field no longer compiles. Add both fields, or fill the fields you don't set with `..App::from_env(env)`.
+
+**What to search for:** `App {` across `src/` and `tests/`.
+
+---
+
+### Behavioral changes and optional cleanups
+
+- **Lost database connections.** If the connection drops while a query runs, Laravel reconnects and runs the query once more. This includes writes, but not cursors or queries inside a transaction. If the database committed a write before the connection dropped, the retry can apply it twice. Protect writes that must not repeat, such as creating an order, with a unique index.
+- **IPv6 rate limits.** Guest limits and login throttling now count every address in an IPv6 `/64` network together. IPv4 limits still apply per address. If you build your own rate limit keys from `request.ip()`, use `request.ip_network()` to get the same behavior.
+
+---
+
+<a name="v0-4-0"></a>
+## v0.4.0
+
+### Breaking API changes
+
+#### Validation rules take an array of choices
+
+In `#[validate]` attributes, wrap the values for `one_of`, `not_one_of`, `contains`, and `doesnt_contain` in brackets. For example, change `one_of("draft", "published")` to `one_of(["draft", "published"])` and `contains("editor")` to `contains(["editor"])`.
+
+[Conditional rules](validation.md#conditional-rules) now match any value in a Rust array, vector, or slice. If you used `required_if(ids, [1, 2])` to compare the entire array, use `required_if(ids, json!([1, 2]))` instead.
+
+#### Models now have a `load_where` method
+
+If a `#[model]` struct defines a field or method named `load_where`, rename it to avoid a conflict with the new [relationship loader](model-relationships.md#loading-into-models-you-already-have). For a database column named `load_where`, add `#[column("load_where")]` to the renamed field. You don't need to rename the column.
+
+#### `laravel::str::Ulid` is a lowercase type of its own
+
+`laravel::str::Ulid` no longer re-exports the `ulid` crate's `Ulid`. It displays, serializes, and is stored in lowercase, as Laravel's ULIDs are, and it parses either case. Besides `timestamp_ms()`, it has no methods of its own:
+
+| Before | After |
+| --- | --- |
+| `Ulid::new()` | `laravel::str::ulid()` |
+| `ulid.to_string()` or `ulid.to_str(&mut buf)`, in uppercase | `ulid.to_string()`, in lowercase |
+| Any other `ulid` crate method, such as `ulid.increment()` or `Ulid::with_source(&mut rng)` | Convert with `ulid::Ulid::from(id)` and `Ulid::from(value)`, using `ulid` 3 |
+
+**What to search for:** `Ulid::new(`, `.to_str(`, `.increment()`, `with_source`, and `ulid::Ulid` across `src/`, `database/`, and `tests/`, and `ulid =` in `Cargo.toml`.
+
+Only `laravel::str::Ulid` implements `ModelKey` and converts to and from database values. A model keyed by `ulid::Ulid` should use `laravel::str::Ulid` instead.
+
+Keys that earlier versions stored are in uppercase, and a `Ulid` is now bound in lowercase. On PostgreSQL and SQLite, which compare text by case, `find`, route model binding, and `where` clauses on those columns no longer match the uppercase rows. Lowercase the stored values in a migration, both the keys and the columns that reference them, such as `UPDATE posts SET id = lower(id)` and `UPDATE comments SET post_id = lower(post_id)`. Where a foreign key constraint checks those columns, drop it before the updates and add it back after them. MySQL's default collations ignore case, so rows there still match.
+
+#### `TypesenseEngine` has an `embedding_api_key` field
+
+`laravel::config::search::TypesenseEngine` gains `embedding_api_key`, read from `TYPESENSE_EMBEDDING_API_KEY`. A struct literal that lists every field no longer compiles. Add `embedding_api_key: None`, or fill the fields you don't set with `..TypesenseEngine::from_env(env)`.
+
+**What to search for:** `TypesenseEngine {` across `src/` and `tests/`.
+
+#### Scoped route bindings require a relationship
+
+A [nested model](models.md#nested-models) is scoped to its parent when the child parameter uses a custom key, such as `/users/{user}/blog/{post:slug}`, or when the route or group calls `scope_bindings`. When a handler binds both models and no relationship connects them, earlier versions looked up the child without its parent. Laravel now responds with a `500` error that names both models. Because the route still compiles, the error appears only when a request hits the route. Scoped broadcast channels fail with a `500` when the bound models have no relationship, and a hand-written `RouteModel` implementation fails with a `500` whenever it is bound as a scoped child.
+
+If the child belongs to the parent, add the [relationship](model-relationships.md) between them. If the two models are unrelated, such as a shared period in `/groups/{group}/periods/{period:number}`, call `without_scoped_bindings` on the route or group:
+
+```rust
+route
+    .put("/groups/{group}/periods/{period:number}", groups::periods::update)
+    .without_scoped_bindings();
+```
+
+**What to search for:** route paths that nest a `{child:key}` parameter under another parameter, `scope_bindings`, and `impl RouteModel` across `src/`.
+
+#### `RequestGuard::user` takes `&mut Request`
+
+`laravel::auth::RequestGuard::user` now takes `request: &mut Request` instead of `request: &Request` so guards can attach verified credentials, such as token scopes, to `request.extensions_mut()`. Update your `RequestGuard` implementations to accept `&mut Request`.
+
+**What to search for:** `impl RequestGuard for` across `src/` and `tests/`.
+
+#### `S3Disk` has `prefix`, `connect_timeout`, and `timeout` fields
+
+`laravel::config::filesystems::S3Disk` gains `prefix`, `connect_timeout`, and `timeout`. `S3Disk::from_env` reads `prefix` from `AWS_PREFIX`. A struct literal that lists every field no longer compiles. Add `prefix: String::new()`, `connect_timeout: None`, and `timeout: None`, or fill the fields you don't set with `..S3Disk::from_env(env)` or `..S3Disk::new(bucket, region)`.
+
+**What to search for:** `S3Disk {` across `src/` and `tests/`.
+
+---
+
+### Behavioral changes and optional cleanups
+
+- **Remember me.** Laravel now checks the expiration date in each "remember me" cookie. Cookies from earlier versions have no expiration date in their contents, so users who selected "remember me" will need to sign in again when their sessions expire.
+
+---
+
 <a name="v0-3-0"></a>
 ## v0.3.0
 

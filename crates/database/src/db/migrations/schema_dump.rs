@@ -11,10 +11,16 @@ use std::process::Stdio;
 use tokio::io::AsyncWriteExt as _;
 
 use crate::Result;
+#[cfg(feature = "database-mysql")]
+use crate::config::database::MySqlOptions;
 #[cfg(feature = "database-postgres")]
+use crate::config::database::PostgresOptions;
+#[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
 use crate::config::database::SslMode;
 #[cfg(feature = "database-sqlite")]
 use crate::db::AssertSqlSafe;
+#[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
+use crate::db::driver::DatabaseError;
 use crate::db::driver::DriverOptions;
 use crate::db::{Connection, Driver};
 
@@ -137,7 +143,7 @@ pub async fn dump(connection: &Connection, path: &Path, migration_data: bool) ->
     let dumped: Vec<u8> = match connection.driver() {
         #[cfg(feature = "database-postgres")]
         Driver::Postgres => {
-            let client = Client::postgres(connection)?;
+            let client = Client::postgres(connection).await?;
             let mut dumped = client
                 .run("pg_dump", &["--no-owner", "--no-acl", "--schema-only"], None)
                 .await?;
@@ -163,7 +169,7 @@ pub async fn dump(connection: &Connection, path: &Path, migration_data: bool) ->
         }
         #[cfg(feature = "database-mysql")]
         Driver::MySql | Driver::MariaDb => {
-            let client = Client::mysql(connection)?;
+            let client = Client::mysql(connection).await?;
             let schema = client.mysqldump(&["--routines", "--no-data"]).await?;
             let schema = String::from_utf8_lossy(&schema);
             let auto_increment = regex::Regex::new(r"(?i)\s+AUTO_INCREMENT=[0-9]+").expect("the pattern is valid");
@@ -205,36 +211,32 @@ pub async fn dump(connection: &Connection, path: &Path, migration_data: bool) ->
         .map_err(|error| crate::error::fail(format!("failed to write `{}`: {error}", path.display())))
 }
 
-/// `sqlite3`'s schema without SQLite's own tables or the shadow tables of virtual tables, which
-/// creating the virtual table creates, then the `migrations` table's `INSERT` statements.
+/// The schema without SQLite's own tables or the shadow tables of virtual tables, which creating
+/// the virtual table creates, then the `migrations` table's `INSERT` statements.
 #[cfg(feature = "database-sqlite")]
 async fn dump_sqlite(connection: &Connection, migration_data: bool) -> Result<Vec<u8>> {
-    let client = Client::sqlite(connection)?;
-    let schema = client.run("sqlite3", &[".schema --indent"], None).await?;
-    let internal = regex::Regex::new(r"(?is)CREATE TABLE sqlite_.+?\);[\r\n]+").expect("the pattern is valid");
-    let mut schema = internal.replace_all(&String::from_utf8_lossy(&schema), "").into_owned();
-
-    let shadows = connection
-        .query("SELECT name FROM pragma_table_list WHERE schema = 'main' AND type = 'shadow'")
+    let statements = connection
+        .query(
+            r"SELECT sql FROM sqlite_schema
+            WHERE sql IS NOT NULL
+                AND tbl_name NOT LIKE 'sqlite\_%' ESCAPE '\'
+                AND tbl_name NOT IN (SELECT name FROM pragma_table_list WHERE schema = 'main' AND type = 'shadow')
+            ORDER BY rowid",
+        )
         .use_write_connection()
         .select()
         .await?;
-    for row in &shadows {
-        let name: String = row.try_get("name")?;
-        for quote in ['\'', '"'] {
-            let pattern = format!(
-                r"(?m)^CREATE TABLE IF NOT EXISTS {quote}{}{quote}[^;]*;\r?\n",
-                regex::escape(&name)
-            );
-            schema = regex::Regex::new(&pattern)
-                .expect("the pattern is escaped")
-                .replace_all(&schema, "")
-                .into_owned();
-        }
+    let mut schema = String::new();
+    for row in &statements {
+        let sql: String = row.try_get("sql")?;
+        schema.push_str(&sql);
+        // SQLite keeps a statement's trailing `--` comment, which would hide a `;` on its line...
+        schema.push_str("\n;\n");
     }
     schema.push('\n');
 
     if migration_data {
+        let client = Client::sqlite(connection)?;
         let rows = client.run("sqlite3", &[".dump 'migrations'"], None).await?;
         let insert = regex::Regex::new(r"(?i)^\s*(--|INSERT\s)").expect("the pattern is valid");
         for line in String::from_utf8_lossy(&rows)
@@ -259,7 +261,7 @@ pub async fn load(connection: &Connection, dump: &SchemaFile) -> Result<()> {
     match connection.driver() {
         #[cfg(feature = "database-postgres")]
         Driver::Postgres => {
-            let client = Client::postgres(connection)?;
+            let client = Client::postgres(connection).await?;
             let stdin = Some(dump.contents());
             if dump.is_sql() {
                 client
@@ -275,7 +277,7 @@ pub async fn load(connection: &Connection, dump: &SchemaFile) -> Result<()> {
         }
         #[cfg(feature = "database-mysql")]
         Driver::MySql | Driver::MariaDb => {
-            let client = Client::mysql(connection)?;
+            let client = Client::mysql(connection).await?;
             let database = format!("--database={}", client.database);
             client.run("mysql", &[&database], Some(dump.contents())).await?;
         }
@@ -313,6 +315,25 @@ fn temporary(contents: &[u8]) -> Result<tempfile::NamedTempFile> {
     Ok(file)
 }
 
+/// The writer's options, with the password from the connection's password provider when it has
+/// one, so the clients log in as a new connection would.
+#[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
+async fn writer_options(connection: &Connection) -> Result<DriverOptions> {
+    let mut options = DriverOptions::resolve(&connection.writer_source(), Path::new(""), None)?;
+    let config = connection.configuration();
+    if let Some(provider) = &config.password_provider
+        && let Some((request, password)) = options.login()
+    {
+        let provided = tokio::time::timeout(*config.acquire_timeout, provider.password(request))
+            .await
+            .map_err(|_| DatabaseError::PoolTimedOut)?
+            .map_err(DatabaseError::Password)?;
+        *password = Some(provided);
+    }
+
+    Ok(options)
+}
+
 /// How to run the database's command-line clients against the connection's writer: the
 /// arguments that connect, which come before a command's own, and the environment.
 struct Client {
@@ -347,11 +368,11 @@ impl Client {
         }
     }
 
-    /// `pg_dump`, `psql`, and `pg_restore` take the password from `PGPASSWORD` and the TLS mode
-    /// from `PGSSLMODE`.
+    /// `pg_dump`, `psql`, and `pg_restore` take the password from `PGPASSWORD`, the TLS mode from
+    /// `PGSSLMODE`, and the root certificate from `PGSSLROOTCERT`.
     #[cfg(feature = "database-postgres")]
-    fn postgres(connection: &Connection) -> Result<Self> {
-        let options = match DriverOptions::resolve(&connection.writer_source(), Path::new(""), None)? {
+    async fn postgres(connection: &Connection) -> Result<Self> {
+        let options = match writer_options(connection).await? {
             DriverOptions::Postgres(options) => options,
             #[cfg(any(feature = "database-mysql", feature = "database-sqlite"))]
             _ => return Err(crate::error::fail("database connection doesn't use PostgreSQL")),
@@ -372,6 +393,9 @@ impl Client {
             SslMode::VerifyFull => "verify-full",
         };
         env.push(("PGSSLMODE", OsString::from(ssl_mode)));
+        if let Some(root) = root_cert(&options, client_has_root_cert()) {
+            env.push(("PGSSLROOTCERT", root));
+        }
         let database = options
             .database
             .as_deref()
@@ -385,10 +409,11 @@ impl Client {
         Ok(Self::new(connect, env))
     }
 
-    /// `mysqldump` and `mysql` read the password from a private option file, named first.
+    /// `mysqldump` and `mysql` read the password and the root certificate from a private option
+    /// file, named first.
     #[cfg(feature = "database-mysql")]
-    fn mysql(connection: &Connection) -> Result<Self> {
-        let options = match DriverOptions::resolve(&connection.writer_source(), Path::new(""), None)? {
+    async fn mysql(connection: &Connection) -> Result<Self> {
+        let options = match writer_options(connection).await? {
             DriverOptions::MySql { options, .. } => options,
             #[cfg(any(feature = "database-postgres", feature = "database-sqlite"))]
             _ => return Err(crate::error::fail("database connection doesn't use MySQL")),
@@ -413,11 +438,21 @@ impl Client {
         if let Some(password) = &options.password {
             lines.push(format!("password={}", quote(password)));
         }
+        if let Some(root) = ssl_ca(&options) {
+            lines.push(format!("ssl-ca={}", quote(&root.to_string_lossy())));
+        }
         lines.push(String::new());
         let defaults = temporary(lines.join("\n").as_bytes())?;
         let connect = vec![format!("--defaults-extra-file={}", defaults.path().display()).into()];
+        let mut env = Vec::new();
+        if options.enable_cleartext_plugin {
+            // `LIBMYSQL_ENABLE_CLEARTEXT_PLUGIN=1` works with MySQL's `mysql` and `mysqldump`
+            // clients without failing on MariaDB's `mysqldump`, which rejects
+            // `--enable-cleartext-plugin`.
+            env.push(("LIBMYSQL_ENABLE_CLEARTEXT_PLUGIN", OsString::from("1")));
+        }
 
-        let mut client = Self::new(connect, Vec::new());
+        let mut client = Self::new(connect, env);
         client._defaults = Some(defaults);
         client.database = database.to_owned();
         client.mariadb = connection.driver() == Driver::MariaDb;
@@ -566,11 +601,211 @@ fn failed(program: &str, stderr: &str) -> crate::Error {
     crate::error::fail(format!("`{program}` failed: {stderr}"))
 }
 
+/// The root certificate for the PostgreSQL clients to verify the server with: the connection's,
+/// when the connection verifies the server. `verify-full` without one trusts the system's roots, as
+/// the connection does, unless the client has a root certificate of its own.
+#[cfg(feature = "database-postgres")]
+fn root_cert(options: &PostgresOptions, client_has_root_cert: bool) -> Option<OsString> {
+    match (&options.ssl_root_cert, options.ssl_mode) {
+        (Some(root), SslMode::VerifyCa | SslMode::VerifyFull) => Some(root.into()),
+        (None, SslMode::VerifyFull) if !client_has_root_cert => Some(OsString::from("system")),
+        _ => None,
+    }
+}
+
+/// Whether libpq finds a root certificate without one from the connection: `PGSSLROOTCERT` is set,
+/// or its default `root.crt` exists.
+#[cfg(feature = "database-postgres")]
+fn client_has_root_cert() -> bool {
+    if std::env::var_os("PGSSLROOTCERT").is_some_and(|root| !root.is_empty()) {
+        return true;
+    }
+    let default = if cfg!(windows) {
+        std::env::var_os("APPDATA").map(|data| PathBuf::from(data).join("postgresql").join("root.crt"))
+    } else {
+        std::env::home_dir().map(|home| home.join(".postgresql").join("root.crt"))
+    };
+
+    default.is_some_and(|root| root.exists())
+}
+
+/// The root certificate for the MySQL clients to verify the server with: the connection's, when the
+/// connection verifies the server. MySQL's client verifies the server when given one, and doesn't
+/// otherwise.
+#[cfg(feature = "database-mysql")]
+fn ssl_ca(options: &MySqlOptions) -> Option<&Path> {
+    match (&options.ssl_root_cert, options.ssl_mode) {
+        (Some(root), SslMode::VerifyCa | SslMode::VerifyFull) => Some(root),
+        _ => None,
+    }
+}
+
 /// The client a program belongs to, and a package that installs it.
 fn package(program: &str) -> (&'static str, &'static str) {
     match program {
         "pg_dump" | "psql" | "pg_restore" => ("PostgreSQL's client", "postgresql-client"),
         "mysqldump" | "mysql" => ("MySQL's client", "mysql-client"),
         _ => ("SQLite's command-line shell", "sqlite3"),
+    }
+}
+
+#[cfg(all(test, feature = "database-postgres"))]
+mod tests {
+    use super::*;
+    use crate::config::database::{ConnectionConfig, Database};
+    use crate::db::DatabaseManager;
+
+    fn root(url: &str, client_has_root_cert: bool) -> Option<String> {
+        let manager = DatabaseManager::new(&Database::default(), "");
+        let connection = manager.connect(ConnectionConfig::new(url)).unwrap();
+        let DriverOptions::Postgres(options) =
+            DriverOptions::resolve(&connection.writer_source(), Path::new(""), None).unwrap()
+        else {
+            unreachable!("the URL is a PostgreSQL URL")
+        };
+
+        root_cert(&options, client_has_root_cert).map(|root| root.into_string().unwrap())
+    }
+
+    #[test]
+    fn postgres_clients_verify_the_server_with_the_connections_root_certificate() {
+        for mode in ["verify-full", "verify-ca"] {
+            let url = format!("postgres://app@db/app?sslmode={mode}&sslrootcert=/etc/ssl/ca.pem");
+            assert_eq!(root(&url, false).as_deref(), Some("/etc/ssl/ca.pem"), "{mode}");
+            assert_eq!(root(&url, true).as_deref(), Some("/etc/ssl/ca.pem"), "{mode}");
+        }
+    }
+
+    #[test]
+    fn postgres_clients_trust_the_system_roots_when_the_connection_does() {
+        for url in [
+            "postgres://app@db/app?sslrootcert=system",
+            "postgres://app@db/app?sslmode=verify-full",
+        ] {
+            assert_eq!(root(url, false).as_deref(), Some("system"), "{url}");
+            assert_eq!(root(url, true), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn postgres_clients_only_get_a_root_certificate_when_the_connection_verifies_the_server() {
+        for url in [
+            "postgres://app@db/app",
+            "postgres://app@db/app?sslmode=require&sslrootcert=/etc/ssl/ca.pem",
+            "postgres://app@db/app?sslmode=verify-ca",
+        ] {
+            assert_eq!(root(url, false), None, "{url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn writer_options_stops_a_stalled_password_provider_at_acquire_timeout() {
+        use std::time::{Duration, Instant};
+
+        let manager = DatabaseManager::new(&Database::default(), "");
+        let mut config = ConnectionConfig::new("postgres://app@db/app").password_provider(|_| std::future::pending());
+        config.acquire_timeout = Duration::from_millis(150).into();
+        let connection = manager.connect(config).unwrap();
+
+        let started = Instant::now();
+        let error = writer_options(&connection).await.unwrap_err();
+        assert!(
+            matches!(error.downcast_ref::<DatabaseError>(), Some(DatabaseError::PoolTimedOut)),
+            "expected PoolTimedOut, got {error:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "writer_options waited {:?} past its 150ms acquire_timeout",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn writer_options_wraps_password_provider_errors_preserving_the_error_type() {
+        #[derive(Debug, thiserror::Error)]
+        #[error("token signing failed")]
+        struct TokenError;
+
+        let manager = DatabaseManager::new(&Database::default(), "");
+        let config = ConnectionConfig::new("postgres://app@db/app")
+            .password_provider(|_| async { Err(crate::Error::from(TokenError)) });
+        let connection = manager.connect(config).unwrap();
+
+        let error = writer_options(&connection).await.unwrap_err();
+        let Some(DatabaseError::Password(provider_error)) = error.downcast_ref::<DatabaseError>() else {
+            panic!("expected DatabaseError::Password, got {error:?}");
+        };
+        assert!(provider_error.is::<TokenError>());
+        assert!(error.chain().any(|cause| cause.is::<TokenError>()));
+    }
+}
+
+#[cfg(all(test, feature = "database-mysql"))]
+mod mysql_tests {
+    use super::*;
+    use crate::config::database::{ConnectionConfig, Database};
+    use crate::db::DatabaseManager;
+
+    fn ca(url: &str) -> Option<PathBuf> {
+        let manager = DatabaseManager::new(&Database::default(), "");
+        let connection = manager.connect(ConnectionConfig::new(url)).unwrap();
+        let DriverOptions::MySql { options, .. } =
+            DriverOptions::resolve(&connection.writer_source(), Path::new(""), None).unwrap()
+        else {
+            unreachable!("the URL is a MySQL URL")
+        };
+
+        ssl_ca(&options).map(Path::to_path_buf)
+    }
+
+    #[test]
+    fn mysql_clients_verify_the_server_with_the_connections_root_certificate() {
+        for scheme in ["mysql", "mariadb"] {
+            for mode in ["verify_identity", "verify_ca"] {
+                let url = format!("{scheme}://app@db/app?ssl-mode={mode}&ssl-ca=/etc/ssl/ca.pem");
+                assert_eq!(ca(&url).as_deref(), Some(Path::new("/etc/ssl/ca.pem")), "{url}");
+            }
+        }
+    }
+
+    #[test]
+    fn mysql_clients_only_get_a_root_certificate_when_the_connection_verifies_the_server() {
+        for url in [
+            "mysql://app@db/app",
+            "mysql://app@db/app?ssl-mode=required&ssl-ca=/etc/ssl/ca.pem",
+            "mysql://app@db/app?ssl-mode=verify_identity",
+        ] {
+            assert_eq!(ca(url), None, "{url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn mysql_clients_set_cleartext_plugin_env_when_enabled() {
+        let manager = DatabaseManager::new(&Database::default(), "");
+        let plain = manager
+            .connect(ConnectionConfig::new("mysql://app@db/app?ssl-mode=verify_identity"))
+            .unwrap();
+        let client = Client::mysql(&plain).await.unwrap();
+        assert!(
+            !client
+                .env
+                .iter()
+                .any(|(key, _)| *key == "LIBMYSQL_ENABLE_CLEARTEXT_PLUGIN")
+        );
+
+        let iam = manager
+            .connect(ConnectionConfig::new(
+                "mysql://app@db/app?ssl-mode=verify_identity&enable_cleartext_plugin=true",
+            ))
+            .unwrap();
+        let client = Client::mysql(&iam).await.unwrap();
+        assert_eq!(
+            client
+                .env
+                .iter()
+                .find(|(key, _)| *key == "LIBMYSQL_ENABLE_CLEARTEXT_PLUGIN")
+                .map(|(_, value)| value.as_os_str()),
+            Some(std::ffi::OsStr::new("1"))
+        );
     }
 }

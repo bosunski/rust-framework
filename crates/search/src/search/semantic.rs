@@ -14,7 +14,7 @@ use super::engine::Hits;
 use super::index::Index;
 use crate::Result;
 use crate::context::{Context, Internals as _};
-use crate::db::Vector;
+use crate::db::{TextEmbedder, Vector};
 use crate::error::ErrorContext as _;
 
 /// How many texts Laravel passes the embedder at once.
@@ -32,9 +32,11 @@ const RANK_CONSTANT: f64 = 60.0;
 
 type Embed = dyn Fn(Vec<String>) -> BoxFuture<'static, Result<Vec<Vector>>> + Send + Sync;
 
-/// The application's embedder, which `app.search().embed_with(..)` registers.
 #[derive(Clone)]
-pub(crate) struct Embedder(Arc<Embed>);
+pub(crate) enum Embedder {
+    Custom(Arc<Embed>),
+    Ai(TextEmbedder),
+}
 
 impl fmt::Debug for Embedder {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -48,39 +50,47 @@ impl Embedder {
         F: Fn(Vec<String>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Vec<Vector>>> + Send + 'static,
     {
-        Self(Arc::new(move |texts| Box::pin(embed(texts))))
+        Self::Custom(Arc::new(move |texts| Box::pin(embed(texts))))
     }
 
-    /// The current application's embedder.
-    pub(crate) fn current() -> Option<Self> {
-        Context::current()?.part::<super::Engines>().embedder()
+    fn current() -> Option<Self> {
+        let context = Context::current()?;
+        context
+            .part::<super::Engines>()
+            .embedder()
+            .or_else(|| context.try_part::<TextEmbedder>().cloned().map(Self::Ai))
     }
 }
 
 /// The error of a search or a sync of `model`, as `what` describes, that needs embeddings when
 /// the application has no embedder.
-pub(crate) fn no_embedder(what: &str, model: &str) -> crate::Error {
+fn no_embedder(what: &str, model: &str) -> crate::Error {
     crate::error::fail(format!(
-        "a {what} of `{model}` needs embeddings, and the application has no embedder; register one with \
-         `app.search().embed_with(..)` that calls your embedding provider"
+        "a {what} of `{model}` needs embeddings, and the application has no embedder; enable the `ai` feature on \
+         `laravel-rust` or register one with `app.search().embed_with(..)`"
     ))
 }
 
-/// The embeddings of `texts` from the application's embedder, at most [`BATCH`] at a time, after
-/// checking that there's one for each text with the dimensions that `index`'s model declares.
-pub(crate) async fn embed(index: &Index, model: &str, what: &str, texts: Vec<String>) -> Result<Vec<Vector>> {
-    let Some(embedder) = Embedder::current() else {
-        return Err(no_embedder(what, model));
-    };
-    let Some(dimensions) = index.dimensions else {
-        return Err(no_embedding_field(what, model));
-    };
+/// The embeddings of `texts` from the application's embedder (or the AI SDK's default embedder
+/// when the `ai` feature is enabled), at most [`BATCH`] at a time, after checking that there's
+/// one for each text with the dimensions that `index`'s model declares.
+pub(crate) async fn embed(index: &Index, what: &str, texts: Vec<String>, for_query: bool) -> Result<Vec<Vector>> {
+    let model = index.model;
+    let embedder = Embedder::current().ok_or_else(|| no_embedder(what, model))?;
+    let dimensions = index.dimensions.ok_or_else(|| no_embedding_field(what, model))?;
+
     let mut all = Vec::with_capacity(texts.len());
     for batch in texts.chunks(BATCH) {
         let count = batch.len();
-        let vectors = (embedder.0)(batch.to_vec())
-            .await
-            .with_context(|| format!("embedding {count} texts for `{model}`"))?;
+        let vectors = match &embedder {
+            Embedder::Custom(embed) => embed(batch.to_vec()).await,
+            Embedder::Ai(ai) => ai
+                .embed(batch.to_vec(), Some(dimensions), for_query)
+                .await
+                .map(|vectors| vectors.into_iter().map(Vector::from).collect()),
+        }
+        .with_context(|| format!("embedding {count} texts for `{model}`"))?;
+
         if vectors.len() != count {
             return Err(crate::error::fail(format!(
                 "the embedder returned {} embeddings for {count} texts of `{model}`; return one embedding for each \

@@ -320,8 +320,30 @@ impl Lock {
     }
 }
 
-/// Releases a lock that [`Lock::get`] or [`Block::get`] took when its caller stops waiting, such as a
-/// request that times out or whose client disconnects, before the callback and release finish.
+/// Transfer a lock to another process only if `send` succeeds. Returns `false` without sending
+/// when another owner holds the lock.
+///
+/// # Errors
+///
+/// Fails if the store can't take the lock or `send` fails.
+pub async fn hand_off(lock: &Lock, send: impl Future<Output = Result<()>>) -> Result<bool> {
+    let (mut guard, send) = lock.release_on_drop(|| send);
+    if !guard.acquire().await? {
+        return Ok(false);
+    }
+
+    let result = send.await;
+    if result.is_err()
+        && let Err(error) = lock.release().await
+    {
+        guard.context.report(error);
+    }
+    guard.disarm();
+
+    result.map(|()| true)
+}
+
+/// Releases a lock if its caller stops waiting before the release or handoff finishes.
 struct ReleaseOnDrop<'a> {
     lock: &'a Lock,
     /// Whether this owner may hold the lock, so dropping the guard releases it.
@@ -356,15 +378,17 @@ impl Drop for ReleaseOnDrop<'_> {
         }
         let lock = self.lock.clone();
 
-        // The future was dropped mid-callback, so release in the background, under its context...
+        // Admit releases until the shutdown cut-off so cancelled requests don't leave locks held until expiry...
         #[cfg(feature = "database")]
         let commits = Arc::clone(&self.commits);
-        self.context.clone().sync_scope(|| {
-            let _ = crate::task::background(async move {
-                #[cfg(feature = "database")]
-                commits.finished().await;
-                lock.release().await.map(drop)
-            });
+        let Ok((runtime, work)) = crate::task::admit(&self.context, Context::committed_work, "cache lock release")
+        else {
+            return;
+        };
+        crate::task::run_background(self.context.clone(), &runtime, work, async move {
+            #[cfg(feature = "database")]
+            commits.finished().await;
+            lock.release().await.map(drop)
         });
     }
 }
@@ -458,7 +482,8 @@ impl<'a> IntoFuture for Block<'a> {
 /// When a handler returns it, the response is `423 Locked`, and the error isn't reported. The
 /// message is for the user, so it doesn't name the lock. Read the lock's details with
 /// [`name`](Self::name) and [`wait`](Self::wait).
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("This resource is busy. Please try again.")]
 pub struct LockTimeout {
     name: String,
     wait: Duration,
@@ -477,14 +502,6 @@ impl LockTimeout {
         self.wait.into()
     }
 }
-
-impl fmt::Display for LockTimeout {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("This resource is busy. Please try again.")
-    }
-}
-
-impl std::error::Error for LockTimeout {}
 
 pub fn owner_token() -> String {
     crate::str::random(32)

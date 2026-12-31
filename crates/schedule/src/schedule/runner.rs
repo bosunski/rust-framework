@@ -139,13 +139,16 @@ impl Invocation {
                 "scheduled_task",
                 task = %task.description,
                 otel.name = %task.description,
+                sentry.name = %task.description,
+                sentry.op = "schedule.task",
                 otel.status_code = tracing::field::Empty,
             )
         };
 
-        self.context
-            .of_application()
-            .scope(async {
+        let attempt_context = self.context.of_application();
+        attempt_context
+            .clone()
+            .run_work(async {
                 let overlap = match panic::catch(self.admit(index)).await {
                     Ok(Admission::Admitted(overlap)) => overlap,
                     Ok(Admission::Skipped) => {
@@ -166,10 +169,7 @@ impl Invocation {
                         };
                         return async {
                             Context::expect("scheduled filter failure").report_rendered(&error);
-                            Ok(AttemptOutcome {
-                                progress: Some(fail(result).await),
-                                failed: true,
-                            })
+                            Ok(task_failed(result).await)
                         }
                         .instrument(span)
                         .await;
@@ -183,22 +183,25 @@ impl Invocation {
                         Ok((failed, task.execute(self.invoke.as_ref(), self.captured).await))
                     })
                     .await;
+                    if let Some(finish) = attempt_context.finish() {
+                        finish.await;
+                    }
                     let released = release(overlap).instrument(untraced()).await;
                     let (mut failed, mut result) =
                         outcome.inspect_err(|error| crate::foundation::telemetry::fail(&span, error))?;
                     if let Err(error) = released {
                         result.error.get_or_insert(error);
                     }
-                    failed |= emit(ScheduledTaskFinished { result: result.clone() }).await;
+                    failed |= attempt_context
+                        .clone()
+                        .with_own_finish()
+                        .run_work(emit(ScheduledTaskFinished { result: result.clone() }))
+                        .await;
                     if let Some(error) = &result.error {
                         crate::foundation::telemetry::fail(&span, error);
-                        return Ok(AttemptOutcome {
-                            progress: Some(fail(result).await),
-                            failed: true,
-                        });
+                        return Ok(task_failed(result).await);
                     }
                     if failed {
-                        // A failed listener has no reason of its own...
                         crate::foundation::telemetry::fail(
                             &span,
                             &crate::foundation::telemetry::Summary::new("_OTHER", "a listener of the task failed"),
@@ -206,7 +209,7 @@ impl Invocation {
                     }
 
                     let progress = Progress::Finished {
-                        name: result.task.name.clone(),
+                        name: result.task.name,
                         duration: result.duration.into(),
                     };
                     Ok(AttemptOutcome {
@@ -237,7 +240,7 @@ impl Invocation {
 
         if task.on_one_runner
             && !*self.elections[index]
-                .get_or_try_init(|| task.runner_should_run(self.minute, store).instrument(untraced()))
+                .get_or_try_init(|| task.claim_minute(self.minute, store).instrument(untraced()))
                 .await?
         {
             return Ok(Admission::Skipped);
@@ -252,14 +255,18 @@ impl Invocation {
     }
 }
 
-async fn fail(result: TaskResult) -> Progress {
+async fn task_failed(result: TaskResult) -> AttemptOutcome {
     let progress = Progress::Failed {
         name: result.task.name.clone(),
         duration: Some(result.duration.into()),
         error: result.error.as_ref().map(ToString::to_string),
     };
     emit(ScheduledTaskFailed { result }).await;
-    progress
+
+    AttemptOutcome {
+        progress: Some(progress),
+        failed: true,
+    }
 }
 
 async fn release(overlap: Option<Lock>) -> Result<()> {

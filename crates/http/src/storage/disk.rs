@@ -1,4 +1,4 @@
-use std::{fmt, pin::Pin, sync::Arc, time::SystemTime};
+use std::{collections::HashSet, fmt, path::PathBuf, pin::Pin, sync::Arc, time::SystemTime};
 
 use bytes::{Bytes, BytesMut};
 use futures_util::future::BoxFuture;
@@ -8,9 +8,9 @@ use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use super::{NotFound, error};
 #[cfg(not(target_arch = "wasm32"))]
 use super::{bucket::Bucket as _, local::Local};
-use crate::Result;
 use crate::config::filesystems::Promotion;
 use crate::stream::{Stream, StreamExt, TryStreamExt};
+use crate::{Error, Result};
 
 /// A stream of a file's contents, in chunks. When the read fails partway, the stream yields an
 /// error.
@@ -253,7 +253,7 @@ impl Disk {
             if promotion == Promotion::Required {
                 return Err(error);
             }
-            crate::report(error);
+            crate::error::report_from_framework(error);
         }
 
         spool.rewind().await?;
@@ -398,7 +398,7 @@ impl Disk {
     /// On a local disk, panics outside an application context.
     #[track_caller]
     pub fn get(&self, path: &str) -> impl Future<Output = Result<Bytes>> + Send {
-        crate::error::returned_here(async move { self.get_with_limit(path, 8 * 1024 * 1024).await })
+        self.get_with_limit(path, 8 * 1024 * 1024)
     }
 
     /// Reads a file of up to `limit` bytes into memory. The limit also applies to the bytes
@@ -513,6 +513,89 @@ impl Disk {
         crate::error::returned_here(async move { Ok(!self.exists(path).await?) })
     }
 
+    /// The filesystem path of `path` on a local disk, for a tool that needs a real file, such as
+    /// an image library or a command-line program. An empty `path` is the disk's root. Returns
+    /// `None` for a disk that isn't local, such as an S3 bucket. A read-through disk gives its
+    /// primary's path, even for a file that so far exists only on its fallback. The file and its
+    /// parent directories don't have to exist yet.
+    ///
+    /// ```no_run
+    /// # fn example() -> laravel::Result<()> {
+    /// use laravel::storage;
+    ///
+    /// if let Some(path) = storage::disk("local")?.path("imports/orders.csv")? {
+    ///     // Hand `path` to a program that reads files...
+    /// #   let _ = path;
+    /// }
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`InvalidPath`](super::InvalidPath) for an invalid path.
+    #[track_caller]
+    pub fn path(&self, path: &str) -> Result<Option<PathBuf>> {
+        let path = normalize(path, true)?;
+
+        Ok(match self.write_store() {
+            #[cfg(not(target_arch = "wasm32"))]
+            Store::Local(local) => Some(if path.is_empty() {
+                local.root.clone()
+            } else {
+                local.root.join(path)
+            }),
+            #[cfg(feature = "s3")]
+            Store::S3(_) => None,
+            #[cfg(not(target_arch = "wasm32"))]
+            Store::LaravelCloud(_) => None,
+            Store::Custom(_) => {
+                let _ = path;
+                None
+            }
+        })
+    }
+
+    /// The S3 client, bucket, and object keys of an S3 disk, for requests that `Disk` has no method
+    /// for. The client uses the disk's credentials, endpoint, and timeouts. A read-through disk
+    /// gives its primary's bucket. Needs the `s3` feature.
+    ///
+    /// The client sends each request as you build it, without the disk's encryption and storage
+    /// class. This example tags a file:
+    ///
+    /// ```no_run
+    /// # async fn example() -> laravel::Result<()> {
+    /// use laravel::storage::{self, aws_sdk_s3::types::{Tag, Tagging}};
+    ///
+    /// let uploads = storage::disk("uploads")?.s3_bucket().await?;
+    /// let status = Tag::builder().key("status").value("reviewed").build()?;
+    ///
+    /// uploads
+    ///     .client
+    ///     .put_object_tagging()
+    ///     .bucket(&uploads.bucket)
+    ///     .key(uploads.key("photos/hero.jpg")?)
+    ///     .tagging(Tagging::builder().tag_set(status).build()?)
+    ///     .send()
+    ///     .await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Fails when the disk isn't an S3 disk, which includes a [fake](super::fake) S3 disk.
+    #[cfg(feature = "s3")]
+    #[track_caller]
+    pub fn s3_bucket(&self) -> impl Future<Output = Result<super::S3Bucket>> + Send {
+        crate::error::returned_here(async move {
+            match self.write_store() {
+                Store::S3(s3) => Ok(s3.bucket().await),
+                Store::Local(_) | Store::LaravelCloud(_) | Store::Custom(_) => {
+                    Err(error::unsupported("only an S3 disk that isn't faked has an S3 bucket"))
+                }
+            }
+        })
+    }
+
     /// Returns a file's size in bytes, from [`metadata`](Self::metadata).
     ///
     /// # Errors
@@ -590,6 +673,80 @@ impl Disk {
         })
     }
 
+    /// Deletes several files. S3 and Laravel Cloud disks delete up to 1,000 files with each request.
+    /// Deleting a missing file succeeds. A read-through disk deletes the files from its fallback,
+    /// then from its primary.
+    ///
+    /// When some files can't be deleted, the others still are, and the error lists the files that
+    /// are left:
+    ///
+    /// ```no_run
+    /// use laravel::storage::{self, DeleteFailed};
+    ///
+    /// # async fn example(reports: Vec<String>) -> laravel::Result<()> {
+    /// if let Err(error) = storage::disk("s3")?.delete_many(&reports).await {
+    ///     let Some(failed) = error.downcast_ref::<DeleteFailed>() else {
+    ///         return Err(error);
+    ///     };
+    ///     for (path, reason) in failed.failures() {
+    ///         tracing::warn!("{path} is still on the disk: {reason:#}");
+    ///     }
+    /// }
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`InvalidPath`](super::InvalidPath) for an invalid path, before deleting any
+    /// file, or with [`DeleteFailed`](super::DeleteFailed) when some files can't be deleted.
+    ///
+    /// # Panics
+    ///
+    /// On a local disk, panics outside an application context.
+    #[track_caller]
+    pub fn delete_many(&self, paths: impl IntoIterator<Item: AsRef<str>>) -> impl Future<Output = Result<()>> + Send {
+        let paths = paths
+            .into_iter()
+            .map(|path| normalize(path.as_ref(), false))
+            .collect::<Result<Vec<_>>>();
+
+        crate::error::returned_here(async move {
+            let failures = self.delete_many_inner(&paths?).await;
+            if failures.is_empty() {
+                return Ok(());
+            }
+
+            Err(error::delete_failed(failures))
+        })
+    }
+
+    fn delete_many_inner<'a>(&'a self, paths: &'a [String]) -> BoxFuture<'a, Vec<(String, Error)>> {
+        Box::pin(async move {
+            match &*self.0 {
+                Backend::Store(store) => store.delete_many(paths).await,
+                Backend::ReadThrough { primary, fallback, .. } => {
+                    let mut failures = Vec::new();
+                    for (path, error) in fallback.delete_many_inner(paths).await {
+                        // A read-only fallback also refuses paths that it has no file for...
+                        if !matches!(fallback.exists(&path).await, Ok(false)) {
+                            failures.push((path, error));
+                        }
+                    }
+
+                    let kept: HashSet<&str> = failures.iter().map(|(path, _)| path.as_str()).collect();
+                    let paths: Vec<String> = paths
+                        .iter()
+                        .filter(|path| !kept.contains(path.as_str()))
+                        .cloned()
+                        .collect();
+                    failures.extend(primary.delete_many_inner(&paths).await);
+
+                    failures
+                }
+            }
+        })
+    }
+
     /// Copies a file to `destination` on this disk, replacing any file there.
     ///
     /// # Errors
@@ -604,14 +761,14 @@ impl Disk {
     #[track_caller]
     pub fn copy(&self, path: &str, destination: &str) -> impl Future<Output = Result<()>> + Send {
         crate::error::returned_here(async move {
-            if let Backend::ReadThrough { primary, fallback, .. } = &*self.0 {
-                if primary.exists(path).await? {
-                    Box::pin(primary.copy(path, destination)).await
-                } else {
-                    fallback.copy_to_disk_as(primary, path, destination).await
-                }
+            let Backend::ReadThrough { primary, fallback, .. } = &*self.0 else {
+                return self.copy_to_disk_as(self, path, destination).await;
+            };
+
+            if primary.exists(path).await? {
+                Box::pin(primary.copy(path, destination)).await
             } else {
-                self.copy_to_disk_as(self, path, destination).await
+                fallback.copy_to_disk_as(primary, path, destination).await
             }
         })
     }
@@ -630,27 +787,29 @@ impl Disk {
     #[track_caller]
     pub fn move_to(&self, path: &str, destination: &str) -> impl Future<Output = Result<()>> + Send {
         crate::error::returned_here(async move {
-            if let Backend::ReadThrough { primary, fallback, .. } = &*self.0 {
-                let path = normalize(path, false)?;
-                let destination = normalize(destination, false)?;
-                if self
-                    .deletes_destination(&path, primary.write_store(), &destination)
-                    .await?
-                {
-                    return Err(error::invalid_path(&destination, "can't move a file onto itself"));
-                }
-                if primary.exists(&path).await? {
-                    Box::pin(primary.move_to(&path, &destination)).await?;
-                } else {
-                    fallback.copy_to_disk_as(primary, &path, &destination).await?;
-                }
-                if fallback.exists(&path).await? {
-                    fallback.delete(&path).await?;
-                }
-                Ok(())
-            } else {
-                self.move_to_disk_as(self, path, destination).await
+            let Backend::ReadThrough { primary, fallback, .. } = &*self.0 else {
+                return self.move_to_disk_as(self, path, destination).await;
+            };
+
+            let path = normalize(path, false)?;
+            let destination = normalize(destination, false)?;
+            if self
+                .deletes_destination(&path, primary.write_store(), &destination)
+                .await?
+            {
+                return Err(error::invalid_path(&destination, "can't move a file onto itself"));
             }
+
+            if primary.exists(&path).await? {
+                Box::pin(primary.move_to(&path, &destination)).await?;
+            } else {
+                fallback.copy_to_disk_as(primary, &path, &destination).await?;
+            }
+            if fallback.exists(&path).await? {
+                fallback.delete(&path).await?;
+            }
+
+            Ok(())
         })
     }
 
@@ -675,7 +834,7 @@ impl Disk {
     /// On a local disk, panics outside an application context.
     #[track_caller]
     pub fn copy_to_disk(&self, destination: &Disk, path: &str) -> impl Future<Output = Result<()>> + Send {
-        crate::error::returned_here(async move { self.copy_to_disk_as(destination, path, path).await })
+        self.copy_to_disk_as(destination, path, path)
     }
 
     /// Copies a file to `destination_path` on another disk. Between S3 disks, S3 copies the object
@@ -697,7 +856,7 @@ impl Disk {
         path: &str,
         destination_path: &str,
     ) -> impl Future<Output = Result<()>> + Send {
-        crate::error::returned_here(async move { self.transfer(destination, path, destination_path, false).await })
+        crate::error::returned_here(self.transfer(destination, path, destination_path, false))
     }
 
     /// Moves a file to the same path on another disk, then deletes the original. Use
@@ -713,7 +872,7 @@ impl Disk {
     /// On a local disk, panics outside an application context.
     #[track_caller]
     pub fn move_to_disk(&self, destination: &Disk, path: &str) -> impl Future<Output = Result<()>> + Send {
-        crate::error::returned_here(async move { self.move_to_disk_as(destination, path, path).await })
+        self.move_to_disk_as(destination, path, path)
     }
 
     /// Moves a file to `destination_path` on another disk, then deletes the original. A move
@@ -736,7 +895,7 @@ impl Disk {
         path: &str,
         destination_path: &str,
     ) -> impl Future<Output = Result<()>> + Send {
-        crate::error::returned_here(async move { self.transfer(destination, path, destination_path, true).await })
+        crate::error::returned_here(self.transfer(destination, path, destination_path, true))
     }
 
     async fn transfer(&self, destination: &Disk, path: &str, destination_path: &str, delete: bool) -> Result<()> {
@@ -757,14 +916,6 @@ impl Disk {
                 "can't transfer a file onto itself",
             ));
         }
-        if let Backend::Store(source) = &*self.0
-            && destination_store.copy_from(source, &path, &destination_path).await?
-        {
-            if delete {
-                self.delete(&path).await?;
-            }
-            return Ok(());
-        }
         #[cfg(not(target_arch = "wasm32"))]
         if delete
             && let (Backend::Store(Store::Local(source)), Store::Local(target)) = (&*self.0, destination_store)
@@ -773,11 +924,20 @@ impl Disk {
         {
             return Ok(());
         }
-        let read = self.read_stream(&path).await?;
-        destination.write_boxed(&destination_path, read.stream).await?;
+
+        let copied = match &*self.0 {
+            Backend::Store(source) => destination_store.copy_from(source, &path, &destination_path).await?,
+            Backend::ReadThrough { .. } => false,
+        };
+        if !copied {
+            let read = self.read_stream(&path).await?;
+            destination.write_boxed(&destination_path, read.stream).await?;
+        }
+
         if delete {
             self.delete(&path).await?;
         }
+
         Ok(())
     }
 
@@ -865,13 +1025,15 @@ impl Disk {
         })
     }
 
-    /// Deletes a directory and everything in it. A read-through disk deletes the directory from
-    /// its fallback, then from its primary.
+    /// Deletes a directory and everything in it. S3 and Laravel Cloud disks delete up to 1,000 files
+    /// with each request. A read-through disk deletes the directory from its fallback, then from its
+    /// primary.
     ///
     /// # Errors
     ///
     /// Fails with [`InvalidPath`](super::InvalidPath) for an invalid path, including the disk's
-    /// root, or when the disk can't be written.
+    /// root, or when the disk can't be written. When a bucket can't delete some of the files, fails
+    /// with [`DeleteFailed`](super::DeleteFailed) after the first request that left files behind.
     ///
     /// # Panics
     ///
@@ -901,19 +1063,15 @@ impl Disk {
 
     /// The store that holds a file now: a read-through disk's primary when the primary has the
     /// file, or else its fallback.
-    pub(crate) fn read_store<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<&'a Store>> {
-        Box::pin(async move {
-            match &*self.0 {
-                Backend::Store(store) => Ok(store),
-                Backend::ReadThrough { primary, fallback, .. } => {
-                    if primary.exists(path).await? {
-                        primary.read_store(path).await
-                    } else {
-                        fallback.read_store(path).await
-                    }
-                }
-            }
-        })
+    pub(crate) async fn read_store(&self, path: &str) -> Result<&Store> {
+        let mut disk = self;
+        loop {
+            disk = match &*disk.0 {
+                Backend::Store(store) => return Ok(store),
+                Backend::ReadThrough { primary, .. } if primary.exists(path).await? => primary,
+                Backend::ReadThrough { fallback, .. } => fallback,
+            };
+        }
     }
 
     fn deletes_destination<'a>(
@@ -929,12 +1087,8 @@ impl Disk {
                         || fallback.deletes_destination(path, other, destination).await?)
                 }
                 Backend::Store(store) => {
-                    // Separate driver registrations may refer to the same underlying objects.
-                    // Without a shared identity, keep same-path moves conservative.
-                    if path == destination
-                        && (matches!(store, Store::Custom(_))
-                            || matches!(other, Store::Custom(_))
-                            || store.same_backend(other).await?)
+                    if (path == destination && (matches!(store, Store::Custom(_)) || matches!(other, Store::Custom(_))))
+                        || store.same_location(path, other, destination).await?
                     {
                         return Ok(true);
                     }
@@ -1004,6 +1158,24 @@ impl Store {
         .map_err(|error| self.failed("delete", path, error))
     }
 
+    async fn delete_many(&self, paths: &[String]) -> Vec<(String, Error)> {
+        on_driver!(self, driver => driver.delete_many(paths).await, Self::Custom(driver) => {
+            let mut errors = Vec::new();
+            for path in paths {
+                if let Err(error) = driver.delete(path).await {
+                    errors.push((path.clone(), error));
+                }
+            }
+            errors
+        })
+        .into_iter()
+        .map(|(path, error)| {
+            let error = self.failed("delete", &path, error);
+            (path, error)
+        })
+        .collect()
+    }
+
     async fn make_directory(&self, path: &str) -> Result<()> {
         on_driver!(
             self,
@@ -1053,7 +1225,7 @@ impl Store {
             #[cfg(not(target_arch = "wasm32"))]
             Self::Local(local) => local.root.join(path).display().to_string(),
             #[cfg(all(feature = "s3", not(target_arch = "wasm32")))]
-            Self::S3(s3) => format!("s3://{}/{path}", s3.config.bucket),
+            Self::S3(s3) => format!("s3://{}/{}", s3.config.bucket, s3.key(path)),
             #[cfg(not(target_arch = "wasm32"))]
             Self::LaravelCloud(cloud) => format!("laravel-cloud://{}/{path}", cloud.config.bucket),
         };
@@ -1108,14 +1280,15 @@ impl Store {
         }
     }
 
-    async fn same_backend(&self, other: &Store) -> Result<bool> {
+    async fn same_location(&self, path: &str, other: &Store, destination: &str) -> Result<bool> {
         match (self, other) {
+            #[cfg(all(feature = "s3", not(target_arch = "wasm32")))]
+            // Different endpoints and signing regions may still address the same bucket...
+            (Self::S3(a), Self::S3(b)) => Ok(a.config.bucket == b.config.bucket && a.key(path) == b.key(destination)),
+            _ if path != destination => Ok(false),
             (Self::Custom(a), Self::Custom(b)) => Ok(Arc::ptr_eq(a, b)),
             #[cfg(not(target_arch = "wasm32"))]
             (Self::Local(a), Self::Local(b)) => a.same_root(b).await,
-            #[cfg(all(feature = "s3", not(target_arch = "wasm32")))]
-            // Different endpoints and signing regions may still address the same bucket...
-            (Self::S3(a), Self::S3(b)) => Ok(a.config.bucket == b.config.bucket),
             #[cfg(not(target_arch = "wasm32"))]
             (Self::LaravelCloud(a), Self::LaravelCloud(b)) => {
                 Ok(a.config.bucket == b.config.bucket && a.config.endpoint == b.config.endpoint)
@@ -1126,7 +1299,7 @@ impl Store {
     }
 
     async fn same_object(&self, path: &str, other: &Store, destination: &str) -> Result<bool> {
-        if path == destination && self.same_backend(other).await? {
+        if self.same_location(path, other, destination).await? {
             return Ok(true);
         }
         #[cfg(not(target_arch = "wasm32"))]

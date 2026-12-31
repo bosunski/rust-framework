@@ -4,7 +4,7 @@
 > This is an experimental, independently maintained fork of [Laravel for Rust](https://github.com/laravel/rust-framework).
 > It is unaffiliated with Laravel and Cloudflare.
 
-The `workers/0.3` branch supports the Laravel 0.3 release line. The fork contains changes to boot on JavaScript Wasm and extension points for the [Workers adapter](https://github.com/bosunski/laravel-workers-adapter).
+The `workers/0.7` branch tracks [Laravel 0.7.0](https://github.com/laravel/rust-framework/tree/v0.7.0). The fork contains changes to boot on JavaScript Wasm and extension points for the [Workers adapter](https://github.com/bosunski/laravel-workers-adapter).
 
 Install the adapter and the matching framework revision listed in its [releases](https://github.com/bosunski/laravel-workers-adapter/releases). Report Workers-specific issues in the adapter repository. Use upstream Laravel's issue tracker and security policy for issues that also affect upstream Laravel.
 
@@ -34,6 +34,10 @@ Laravel is accessible, yet powerful, providing tools needed for large, robust ap
 ## Learning Laravel
 
 Laravel for Rust has extensive and thorough [documentation](https://laravel.com/rust/docs), making it a breeze to get started with the framework. If you're new to Laravel for Rust, start with the [installation guide](https://laravel.com/rust/docs/installation).
+
+## Contributing
+
+We welcome bug reports and feature ideas as [issues](https://github.com/laravel/rust-framework/issues). This repository doesn't accept pull requests from outside contributors. Instead, once the Laravel team approves an issue, an agent makes the change and opens the pull request. To learn what makes a good issue and what happens after you open one, check out the [contribution guide](CONTRIBUTING.md).
 
 ## Code of Conduct
 

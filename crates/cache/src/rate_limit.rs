@@ -168,8 +168,7 @@ pub async fn attempt(key: &str, limit: Limit) -> Result<Result<Quota, TooManyAtt
 
 /// Say whether an attempt for the key would be within the limit, without counting one.
 ///
-/// Returns the [`Quota`] left now, or [`TooManyAttempts`]. Count the attempt later with [`hit`],
-/// such as only when a login fails.
+/// Returns the [`Quota`] left now, or [`TooManyAttempts`]. Count the attempt later with [`hit`].
 ///
 /// # Errors
 ///
@@ -263,21 +262,7 @@ impl Bucket {
     }
 
     async fn take(&self, take: Take) -> Result<Result<Quota, TooManyAttempts>> {
-        self.update(|stored, now| {
-            let decision = self.rate.decide(stored, now);
-            let taken = match take {
-                Take::IfAllowed => decision.is_ok(),
-                Take::Never => false,
-                Take::Always => true,
-            };
-            let full_at = taken.then(|| self.rate.after_taking(stored, now));
-            let outcome = decision
-                .map(|()| self.rate.quota(full_at.or(stored), now))
-                .map_err(|wait| self.too_many(wait));
-
-            (full_at, outcome)
-        })
-        .await
+        self.update(|stored, now| self.rate.decide(stored, now, take)).await
     }
 
     /// Give back an attempt that [`attempt`](Self::attempt) took.
@@ -324,13 +309,6 @@ impl Bucket {
             self.key
         )))
     }
-
-    fn too_many(&self, wait: u64) -> TooManyAttempts {
-        TooManyAttempts {
-            limit: self.rate.max,
-            retry_after: Duration::from_nanos(wait),
-        }
-    }
 }
 
 /// A limit's rate, in nanoseconds.
@@ -354,21 +332,25 @@ impl Rate {
         }
     }
 
-    /// When the bucket is full again, if it's taken from now.
-    fn after_taking(self, stored: Option<u64>, now: u64) -> u64 {
-        stored.unwrap_or(0).max(now).saturating_add(self.interval)
-    }
+    /// Return the new time to store, if any, and the outcome of the attempt.
+    fn decide(self, stored: Option<u64>, now: u64, take: Take) -> (Option<u64>, Result<Quota, TooManyAttempts>) {
+        let full_at = stored.unwrap_or(now).max(now).saturating_add(self.interval);
+        let wait = full_at.saturating_sub(now.saturating_add(self.span));
+        let update = match take {
+            Take::IfAllowed => (wait == 0).then_some(full_at),
+            Take::Never => None,
+            Take::Always => Some(full_at),
+        };
 
-    /// Whether an attempt now is within the limit, or else how many nanoseconds until one is.
-    fn decide(self, stored: Option<u64>, now: u64) -> std::result::Result<(), u64> {
-        let full_at = self.after_taking(stored, now);
-        let latest = now.saturating_add(self.span);
-
-        if full_at <= latest {
-            Ok(())
-        } else {
-            Err(full_at - latest)
+        if wait > 0 {
+            let error = TooManyAttempts {
+                limit: self.max,
+                retry_after: Duration::from_nanos(wait),
+            };
+            return (update, Err(error));
         }
+
+        (update, Ok(self.quota(update.or(stored), now)))
     }
 
     /// The attempts left in a bucket that's full again at `stored`.
@@ -432,17 +414,24 @@ impl LimitInternals for Limit {
 
 /// What Laravel's own crates read from a [`TooManyAttempts`] error.
 ///
-/// The `laravel` crate doesn't export this trait, so applications can't call this method.
+/// The `laravel` crate doesn't export this trait, so applications can't call these methods.
 pub trait TooManyAttemptsInternals {
+    /// The wait to show the client, rounded up to whole seconds.
+    fn retry_after_seconds(&self) -> u64;
+
     /// The headers of the error's response.
     fn headers(&self) -> HeaderMap;
 }
 
 impl TooManyAttemptsInternals for TooManyAttempts {
-    fn headers(&self) -> HeaderMap {
-        let seconds = u64::try_from(self.retry_after.as_millis().div_ceil(1_000))
+    fn retry_after_seconds(&self) -> u64 {
+        u64::try_from(self.retry_after.as_nanos().div_ceil(1_000_000_000))
             .unwrap_or(u64::MAX)
-            .max(1);
+            .max(1)
+    }
+
+    fn headers(&self) -> HeaderMap {
+        let seconds = self.retry_after_seconds();
         let now = crate::clock::system_now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
@@ -464,16 +453,17 @@ mod tests {
     const SECOND: u64 = 1_000_000_000;
 
     /// Take attempts at `now` until one is over the limit, and return the stored time and the wait.
-    fn burst(rate: Rate, mut stored: Option<u64>, now: u64) -> (usize, Option<u64>, u64) {
+    fn burst(rate: Rate, mut stored: Option<u64>, now: u64) -> (usize, Option<u64>, Duration) {
         let mut allowed = 0;
         loop {
-            match rate.decide(stored, now) {
-                Ok(()) => {
-                    stored = Some(rate.after_taking(stored, now));
-                    allowed += 1;
-                }
-                Err(wait) => return (allowed, stored, wait),
+            let (update, outcome) = rate.decide(stored, now, Take::IfAllowed);
+            if let Err(error) = outcome {
+                assert_eq!(update, None);
+                return (allowed, stored, error.retry_after);
             }
+            assert!(update > stored, "an allowed attempt advances the bucket");
+            stored = update;
+            allowed += 1;
         }
     }
 
@@ -482,13 +472,11 @@ mod tests {
         let rate = Rate::of(Limit::per_minute(60));
 
         let (allowed, stored, wait) = burst(rate, None, 0);
-        assert_eq!((allowed, wait), (60, SECOND));
+        assert_eq!((allowed, wait), (60, Duration::from_secs(1)));
         assert_eq!(rate.quota(stored, 0).remaining, 0);
 
         let (allowed, stored, wait) = burst(rate, stored, SECOND);
-        assert_eq!((allowed, wait), (1, SECOND));
-
-        // A quiet minute fills the bucket again...
+        assert_eq!((allowed, wait), (1, Duration::from_secs(1)));
         assert_eq!(rate.quota(stored, 62 * SECOND).remaining, 60);
     }
 
@@ -497,9 +485,9 @@ mod tests {
         let rate = Rate::of(Limit::per_hour(1));
 
         let (allowed, stored, wait) = burst(rate, None, 0);
-        assert_eq!((allowed, wait), (1, 3_600 * SECOND));
-        assert!(rate.decide(stored, 3_600 * SECOND - 1).is_err());
-        assert!(rate.decide(stored, 3_600 * SECOND).is_ok());
+        assert_eq!((allowed, wait), (1, Duration::from_hours(1)));
+        assert!(rate.decide(stored, 3_600 * SECOND - 1, Take::Never).1.is_err());
+        assert!(rate.decide(stored, 3_600 * SECOND, Take::Never).1.is_ok());
     }
 
     #[test]

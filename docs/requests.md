@@ -70,6 +70,7 @@ request.origin();    // "https://example.com"
 request.host();      // "example.com"
 request.is_secure(); // Whether it was made over HTTPS
 request.ip();        // The client's IP address, as an `IpAddr`, such as 203.0.113.5
+request.ip_network(); // The IPv4 address or IPv6 network, such as "2001:db8::/64"
 
 if request.method() == Method::POST {
     // ...
@@ -238,6 +239,7 @@ A search or listing page usually reads its filters from the query string, like `
 ```rust
 use laravel::prelude::*;
 use laravel::time::civil::Date;
+use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize, Enum)]
 #[serde(rename_all = "snake_case")]

@@ -48,6 +48,8 @@ pub struct LogLayers {
     layers: Vec<BoxedLayer>,
     #[cfg(feature = "opentelemetry")]
     tracer_provider: Option<opentelemetry_sdk::trace::SdkTracerProvider>,
+    #[cfg(feature = "opentelemetry")]
+    ignore_incoming_traces: bool,
 }
 
 impl LogLayers {
@@ -86,6 +88,30 @@ impl LogLayers {
     pub fn tracer_provider(&mut self, provider: opentelemetry_sdk::trace::SdkTracerProvider) -> &mut Self {
         self.tracer_provider = Some(provider);
         self
+    }
+
+    /// Sets whether incoming HTTP requests continue the trace named in their W3C `traceparent`
+    /// and `tracestate` headers.
+    ///
+    /// Defaults to `true`, so requests from other instrumented services join the caller's trace.
+    /// Pass `false` on applications exposed directly to untrusted clients so callers cannot
+    /// choose trace IDs, influence `parentbased_*` sampling decisions, or inject `tracestate`
+    /// values that propagate to outgoing requests.
+    ///
+    /// ```no_run
+    /// laravel::Application::configure().with_logging(|logging, _| {
+    ///     logging.continue_incoming_traces(false);
+    /// });
+    /// ```
+    #[cfg(feature = "opentelemetry")]
+    pub fn continue_incoming_traces(&mut self, enabled: bool) -> &mut Self {
+        self.ignore_incoming_traces = !enabled;
+        self
+    }
+
+    #[cfg(feature = "opentelemetry")]
+    pub(super) fn continues_incoming_traces(&self) -> bool {
+        !self.ignore_incoming_traces
     }
 }
 
@@ -443,7 +469,7 @@ fn write_request_span(writer: &mut Writer<'_>, request: &RequestState, ansi: boo
         request.id().map(|id| ("id", id)),
         Some(("method", request.method().as_str())),
         Some(("path", request.path())),
-        request.route().map(|route| ("route", route)),
+        request.route().map(|route| ("route", route.uri.as_str())),
     ];
     for (index, (key, value)) in fields.into_iter().flatten().enumerate() {
         if index > 0 {
@@ -747,7 +773,7 @@ where
             work.insert("method".into(), request.method().as_str().into());
             work.insert("path".into(), request.path().into());
             if let Some(route) = request.route() {
-                work.insert("route".into(), route.into());
+                work.insert("route".into(), route.uri.as_str().into());
             }
             line.insert("request".into(), work.into());
         }
@@ -968,6 +994,8 @@ fn is_telemetry_field(name: &str) -> bool {
         "otel.name"
             | "otel.kind"
             | "otel.status_code"
+            | "sentry.name"
+            | "sentry.op"
             | "http.request.method"
             | "http.request.method_original"
             | "http.route"
@@ -1440,7 +1468,13 @@ mod tests {
         request_context
             .request()
             .unwrap()
-            .set_route(Arc::from("/orders/{order}"));
+            .set_route(Arc::new(crate::context::RouteDetails {
+                methods: vec!["GET".to_owned()],
+                domain: None,
+                uri: "/orders/{order}".to_owned(),
+                handler: "orders::show".to_owned(),
+                location: std::panic::Location::caller(),
+            }));
 
         let output = write(
             &LogChannel::stderr().level("warn").format(LogFormat::Text),
